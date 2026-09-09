@@ -10,6 +10,11 @@ from uuid import uuid4
 from classes import *
 from errors import *
 
+
+class _ConnectionGenerationChangedError(ConnectionError):
+    pass
+
+
 # region class MaxClient
 class MaxClient:
     _LOG_LEVELS = {"DEBUG": 10, "INFO": 20, "WARN": 30, "ERROR": 40}
@@ -188,6 +193,10 @@ class MaxClient:
                 if remaining <= 0:
                     raise TimeoutError("Timed out waiting for MAX response")
                 frame = self._read_websocket_frame(timeout=remaining)
+            if generation != self._connection_generation:
+                raise _ConnectionGenerationChangedError(
+                    "MAX connection changed while waiting for response"
+                )
             if self._is_expected_response(frame, seq, opcode):
                 self._log(
                     "DEBUG",
@@ -199,7 +208,9 @@ class MaxClient:
                 )
                 return frame
             self._buffer_frame(frame, generation)
-        raise ConnectionError("Max connection changed while waiting for response")
+        raise _ConnectionGenerationChangedError(
+            "MAX connection changed while waiting for response"
+        )
 
     def _next_frame(self, timeout=None):
         while self._receive_queue:
@@ -324,23 +335,31 @@ class MaxClient:
 
         seq = self.seq
         self._log("DEBUG", "chat_type_lookup_started", chat_id=chat_id, opcode=61, seq=seq)
-        self.websocket.send(
-            json.dumps(
-                {
-                    "ver": 11,
-                    "cmd": 0,
-                    "seq": seq,
-                    "opcode": 61,
-                    "payload": {"chatId": chat_id},
-                }
-            )
-        )
         try:
+            self.websocket.send(
+                json.dumps(
+                    {
+                        "ver": 11,
+                        "cmd": 0,
+                        "seq": seq,
+                        "opcode": 61,
+                        "payload": {"chatId": chat_id},
+                    }
+                )
+            )
             response = self._wait_for_response(
                 seq,
                 61,
                 timeout=self._CHAT_TYPE_LOOKUP_TIMEOUT_SECONDS,
             )
+        except _ConnectionGenerationChangedError:
+            self._log(
+                "WARN",
+                "chat_type_lookup_connection_changed",
+                chat_id=chat_id,
+                opcode=61,
+            )
+            return CHAT_TYPE_UNKNOWN, "lookup_connection_changed"
         except TimeoutError:
             self._log("WARN", "chat_type_lookup_timeout", chat_id=chat_id, opcode=61)
             return CHAT_TYPE_UNKNOWN, "lookup_timeout"

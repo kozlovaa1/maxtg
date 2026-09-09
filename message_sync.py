@@ -149,7 +149,7 @@ class MessageSynchronizer:
         self,
         store,
         bot_token: str,
-        resolve_target: Callable[[int], tuple[str | None, str]],
+        resolve_target: Callable[[object, object], tuple[str | None, str]],
         hydrate_message: Callable = lambda client, event: event.to_message(client),
         render_message: Callable = render_max_message,
         send_iter: Callable = iter_send_to_telegram,
@@ -223,6 +223,8 @@ class MessageSynchronizer:
         metadata = {
             "action": action,
             "chat_id": event.chat_id,
+            "chat_type": getattr(event, "chat_type", "not_available"),
+            "chat_type_source": getattr(event, "chat_type_source", "not_available"),
             "error_code": error_code or "none",
             "event_type": event.event_type,
             "mapping_found": mapping_found,
@@ -377,7 +379,7 @@ class MessageSynchronizer:
         if mapping:
             target, tg_route = mapping.tg_chat_id, "stored_retry"
         else:
-            target, tg_route = self.resolve_target(event.chat_id)
+            target, tg_route = self.resolve_target(client, event)
         if target is None:
             return self._result(event, "ignored_no_route", "not_tracked", False, tg_route=tg_route)
 

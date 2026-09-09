@@ -9,7 +9,7 @@ from max import MaxClient as Client
 from message_store import MessageStore
 from message_sync import MessageSynchronizer
 from monitor_throttle import is_login_token_error, should_send_login_token_alert
-from routing import parse_max_chat_ids, parse_tg_chat_map, telegram_target_for
+from routing import parse_max_chat_ids, parse_tg_chat_map, telegram_create_target_for
 from telegram import send_monitor_message
 
 
@@ -21,10 +21,12 @@ MAX_CHAT_IDS, MAX_CHAT_IDS_WARNINGS = parse_max_chat_ids(os.getenv("MAX_CHAT_IDS
 TG_BOT_TOKEN = os.getenv("TG_BOT_TOKEN")
 TG_CHAT_ID = os.getenv("TG_CHAT_ID")
 TG_CHAT_MAP, TG_CHAT_MAP_WARNINGS = parse_tg_chat_map(os.getenv("TG_CHAT_MAP"))
+TG_PRIVATE_CHAT_ID = os.getenv("TG_PRIVATE_CHAT_ID", "").strip() or None
 TRACKED_MAX_CHAT_IDS = set(MAX_CHAT_IDS) | set(TG_CHAT_MAP)
 MONITOR_ID = os.getenv("MONITOR_ID")
 MONITOR_DEBUG = os.getenv("MONITOR_DEBUG", "").lower() in ("1", "true", "yes", "on")
 BOT_NAME = os.getenv("BOT_NAME", os.getenv("HOSTNAME", "maxtg"))
+LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 configured_message_map_path = os.getenv("MESSAGE_MAP_DB_PATH")
 MESSAGE_MAP_DB_PATH = configured_message_map_path or "./data/message-map.sqlite3"
 
@@ -35,7 +37,12 @@ if configured_message_map_path is None and Path("/.dockerenv").exists():
         flush=True,
     )
 
-if not MAX_TOKEN or not TRACKED_MAX_CHAT_IDS or not TG_BOT_TOKEN or (not TG_CHAT_ID and not TG_CHAT_MAP):
+if (
+    not MAX_TOKEN
+    or not TG_BOT_TOKEN
+    or (not TRACKED_MAX_CHAT_IDS and not TG_PRIVATE_CHAT_ID)
+    or (not TG_CHAT_ID and not TG_CHAT_MAP and not TG_PRIVATE_CHAT_ID)
+):
     print("Ошибка в .env, перепроверьтье", flush=True)
 
 for warning in MAX_CHAT_IDS_WARNINGS:
@@ -70,12 +77,33 @@ def monitor_debug(text: str):
         monitor_event("Max debug", text)
 
 
-def resolve_create_target(max_chat_id: int):
-    if max_chat_id not in TRACKED_MAX_CHAT_IDS:
-        return None, "ignored_not_in_MAX_CHAT_IDS"
-    target, route = telegram_target_for(max_chat_id, TG_CHAT_MAP, TG_CHAT_ID)
-    if target is None:
-        return None, "ignored_no_TG_TARGET"
+def resolve_create_target(active_client: Client, event):
+    chat_type = event.chat_type
+    chat_type_source = event.chat_type_source
+    requires_chat_type_lookup = (
+        event.chat_id not in TG_CHAT_MAP
+        and event.chat_id not in TRACKED_MAX_CHAT_IDS
+        and TG_PRIVATE_CHAT_ID is not None
+        and chat_type == "UNKNOWN"
+    )
+    if requires_chat_type_lookup:
+        chat_type, chat_type_source = active_client.get_chat_type(event.chat_id)
+
+    target, route = telegram_create_target_for(
+        event.chat_id,
+        chat_type,
+        TG_CHAT_MAP,
+        TRACKED_MAX_CHAT_IDS,
+        TG_CHAT_ID,
+        TG_PRIVATE_CHAT_ID,
+    )
+    if LOG_LEVEL == "DEBUG":
+        print(
+            f"[{BOT_NAME}] level=DEBUG component=routing event=create_target_resolved "
+            f"chat_id={event.chat_id} chat_type={chat_type} "
+            f"chat_type_source={chat_type_source} tg_route={route}",
+            flush=True,
+        )
     return target, route
 
 

@@ -84,6 +84,17 @@ class MaxChatTypeTest(unittest.TestCase):
         self.assertEqual(("UNKNOWN", "lookup_timeout"), client.get_chat_type(10))
         self.assertEqual({}, client._chat_types)
 
+    def test_lookup_send_failure_returns_unknown_without_caching(self):
+        client = self.make_client()
+
+        def failing_send(_payload):
+            raise ConnectionError("closed")
+
+        client.websocket.send = failing_send
+
+        self.assertEqual(("UNKNOWN", "lookup_failed"), client.get_chat_type(10))
+        self.assertEqual({}, client._chat_types)
+
     def test_lookup_rejects_mismatched_chat_response(self):
         response = {
             "seq": 1,
@@ -93,6 +104,26 @@ class MaxChatTypeTest(unittest.TestCase):
         client = self.make_client([response])
 
         self.assertEqual(("UNKNOWN", "lookup_unknown"), client.get_chat_type(10))
+        self.assertEqual({}, client._chat_types)
+
+    def test_lookup_does_not_cache_response_after_connection_changes(self):
+        response = {
+            "seq": 1,
+            "opcode": 61,
+            "payload": {"chat": {"id": 10, "type": "DIALOG"}},
+        }
+        client = self.make_client([response])
+        original_recv = client.websocket.recv
+
+        def reconnecting_recv(timeout=None):
+            client._reset_connection_state()
+            return original_recv(timeout)
+
+        client.websocket.recv = reconnecting_recv
+
+        self.assertEqual(
+            ("UNKNOWN", "lookup_connection_changed"), client.get_chat_type(10)
+        )
         self.assertEqual({}, client._chat_types)
 
 

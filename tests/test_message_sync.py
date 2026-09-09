@@ -1,3 +1,5 @@
+import contextlib
+import io
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
@@ -13,12 +15,21 @@ from message_sync import (
 from telegram import TelegramReceipt
 
 
-def event(event_type, revision=100, message_id="max-1", chat_id=10):
+def event(
+    event_type,
+    revision=100,
+    message_id="max-1",
+    chat_id=10,
+    chat_type="UNKNOWN",
+    chat_type_source="unknown",
+):
     return SimpleNamespace(
         event_type=event_type,
         revision=revision,
         message_id=message_id,
         chat_id=chat_id,
+        chat_type=chat_type,
+        chat_type_source=chat_type_source,
     )
 
 
@@ -47,8 +58,8 @@ class MessageSynchronizerTest(unittest.TestCase):
         self.deleted = []
         self.current_render = rendered()
 
-        def resolve_target(chat_id):
-            self.routes.append(chat_id)
+        def resolve_target(client, max_event):
+            self.routes.append((client, max_event.chat_id, max_event.chat_type))
             return "-100-current", "mapped"
 
         def hydrate(_client, max_event):
@@ -301,12 +312,101 @@ class MessageSynchronizerTest(unittest.TestCase):
         self.assertIsNone(self.store.get(10, "max-1"))
 
     def test_unrouted_create_does_not_hydrate(self):
-        self.sync.resolve_target = lambda _chat_id: (None, "ignored_not_tracked")
+        self.sync.resolve_target = lambda _client, _event: (None, "ignored_not_tracked")
 
         result = self.sync.handle_event(None, event("created"))
 
         self.assertEqual("ignored_no_route", result.action)
         self.assertEqual([], self.hydrated)
+
+    def test_create_resolver_receives_client_and_dialog_metadata_once(self):
+        active_client = object()
+
+        result = self.sync.handle_event(
+            active_client,
+            event("created", chat_type="DIALOG", chat_type_source="lookup"),
+        )
+        duplicate = self.sync.handle_event(
+            active_client,
+            event("created", chat_type="DIALOG", chat_type_source="lookup"),
+        )
+
+        self.assertEqual("created", result.action)
+        self.assertEqual("ignored_duplicate", duplicate.action)
+        self.assertEqual([(active_client, 10, "DIALOG")], self.routes)
+
+    def test_private_target_is_stored_for_retry_edit_and_remove(self):
+        self.sync.resolve_target = lambda _client, _event: (
+            "-100-private",
+            "private_dialog",
+        )
+        self.sync.send_iter = lambda *_args: (
+            TelegramReceipt(
+                method="sendMessage",
+                ok=False,
+                error_kind="api",
+                error_code="telegram_500",
+            ),
+        )
+
+        failed = self.sync.handle_event(None, event("created", chat_type="DIALOG"))
+
+        self.assertEqual("create_failed", failed.sync_state)
+        self.assertEqual("-100-private", self.store.get(10, "max-1").tg_chat_id)
+
+        retry_sends = []
+
+        def retry_send(_token, chat_id, _html, _attachments):
+            retry_sends.append(chat_id)
+            yield TelegramReceipt(
+                method="sendMessage", ok=True, message_ids=(501,), telegram_sent_at=900
+            )
+
+        self.sync.resolve_target = lambda *_args: self.fail("retry must use stored target")
+        self.sync.send_iter = retry_send
+        retried = self.sync.handle_event(None, event("created", chat_type="CHANNEL"))
+        self.current_render = rendered(content="content-edited")
+        edited = self.sync.handle_event(None, event("edited", revision=120))
+        removed = self.sync.handle_event(None, event("removed", revision=130))
+
+        self.assertEqual("created", retried.action)
+        self.assertEqual(["-100-private"], retry_sends)
+        self.assertEqual("edited", edited.action)
+        self.assertEqual("deleted", removed.action)
+        self.assertEqual([("-100-private", 501, "rendered-html")], self.edited_text)
+        self.assertEqual([("-100-private", (501,))], self.deleted)
+
+    def test_lifecycle_log_has_route_and_type_metadata_without_message_content(self):
+        self.sync._log_level = "DEBUG"
+        self.current_render = RenderedMessage(
+            html="private-message-content",
+            attachments=(),
+            content_fingerprint="content-private",
+            media_fingerprint="media-a",
+            has_source_content=True,
+        )
+        output = io.StringIO()
+
+        with contextlib.redirect_stdout(output):
+            result = self.sync.handle_event(
+                None,
+                event("created", chat_type="DIALOG", chat_type_source="lookup"),
+            )
+
+        log_output = output.getvalue()
+        self.assertEqual("created", result.action)
+        self.assertIn("chat_type=DIALOG", log_output)
+        self.assertIn("chat_type_source=lookup", log_output)
+        self.assertIn("tg_route=mapped", log_output)
+        self.assertNotIn("private-message-content", log_output)
+
+    def test_edit_and_remove_do_not_invoke_create_resolver(self):
+        self.seed_mapping()
+
+        self.sync.handle_event(None, event("edited", revision=120, chat_type="DIALOG"))
+        self.sync.handle_event(None, event("removed", revision=130, chat_type="DIALOG"))
+
+        self.assertEqual([], self.routes)
 
     def test_stale_edit_does_not_hydrate_or_call_telegram(self):
         self.seed_mapping(revision=200)
@@ -480,7 +580,7 @@ class MessageSynchronizerTest(unittest.TestCase):
         restarted = MessageSynchronizer(
             reopened,
             "token",
-            lambda _chat_id: (None, "unused"),
+            lambda _client, _event: (None, "unused"),
             delete_messages=delete_success,
             now_ms=lambda: now[0],
             sleep=lambda _seconds: None,
