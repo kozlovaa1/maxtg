@@ -1,167 +1,132 @@
 # MAX to Telegram relay bot
 
-Бот пересылает сообщения из выбранных чатов MAX в Telegram.
+> Пересылает новые сообщения из выбранных чатов MAX в Telegram и синхронизирует их редактирование и удаление.
 
-Проект основан на репозитории [chsrdev/maxtg](https://github.com/chsrdev/maxtg).
+Проект основан на [chsrdev/maxtg](https://github.com/chsrdev/maxtg). Один образ можно запускать несколькими Compose-сервисами: у каждого свои токены, маршруты и база соответствий сообщений.
 
 ## Возможности
 
-- Пересылка текстовых сообщений из MAX в Telegram.
-- Пересылка изображений.
-- Поддержка нескольких MAX-чатов через `MAX_CHAT_IDS`.
-- Маршрутизация разных MAX-чатов в разные Telegram-чаты через `TG_CHAT_MAP`.
-- Запуск нескольких экземпляров бота с разными env-файлами через Docker Compose.
-- Опциональные мониторинговые сообщения в Telegram через `MONITOR_ID`.
+- Текст, одиночные изображения и фотоальбомы любого размера.
+- Маршрутизация через общий `TG_CHAT_ID` или карту `TG_CHAT_MAP`.
+- Редактирование уже отправленного Telegram text/caption без создания дубля.
+- Удаление всех Telegram-частей исходного MAX-сообщения.
+- Устойчивое SQLite-сопоставление MAX → Telegram и безопасная обработка повторных событий.
+- Metadata-only мониторинг через `MONITOR_ID`.
 
-## Ограничения
+## Быстрый запуск
 
-- Поддерживаются не все типы сообщений MAX.
-- Файлы кроме изображений могут отображаться как необработанные вложения.
-- При большом количестве сообщений подряд часть сообщений может не успевать пересылаться.
-- Использование неофициального клиента MAX может быть нестабильным.
-
-## Требования
-
-Для обычного запуска:
-
-- Python 3.11 или совместимая версия Python 3.
-- Аккаунт MAX.
-- Telegram-бот, созданный через [@BotFather](https://t.me/BotFather).
-
-Для Docker-запуска:
-
-- Docker.
-- Docker Compose v2.
-
-## Получение токена MAX
-
-В исходном проекте инструкция по получению токена MAX вынесена в закрепленное сообщение Telegram-чата автора: [t.me/intchaserlive](https://t.me/intchaserlive).
-
-## Настройка
-
-Создайте env-файл с настройками:
-
-```env
-MAX_TOKEN=token_from_max
-MAX_CHAT_IDS=max_chat_id_1,max_chat_id_2
-TG_BOT_TOKEN=telegram_bot_token
-TG_CHAT_ID=telegram_chat_id
-TG_CHAT_MAP=max_chat_id_1:telegram_chat_id_1,max_chat_id_2:telegram_chat_id_2
-MONITOR_ID=optional_telegram_monitor_chat_id
-MONITOR_DEBUG=0
-```
-
-Поля:
-
-- `MAX_TOKEN` - токен MAX.
-- `MAX_CHAT_IDS` - один или несколько ID чатов MAX через запятую. Можно записывать в несколько строк; комментарии после `#` игнорируются.
-- `TG_BOT_TOKEN` - токен Telegram-бота.
-- `TG_CHAT_ID` - ID Telegram-чата, группы или канала для пересылки по умолчанию.
-- `TG_CHAT_MAP` - необязательная карта маршрутов `max_chat_id:telegram_chat_id` через запятую. Можно записывать в несколько строк; комментарии после `#` игнорируются.
-- `MONITOR_ID` - необязательный Telegram chat id для сервисных уведомлений.
-- `MONITOR_DEBUG` - `1`, чтобы включить подробные служебные сообщения без текста исходных сообщений.
-
-Для приватных Telegram-каналов ID обычно начинается с `-100`.
-
-Если `TG_CHAT_MAP` не задан, все чаты из `MAX_CHAT_IDS` пересылаются в `TG_CHAT_ID`.
-Если MAX-чат есть в `TG_CHAT_MAP`, сообщение уйдет в указанный для него Telegram-чат. Такой чат считается отслеживаемым даже без отдельного дубля в `MAX_CHAT_IDS`.
-Если MAX-чат есть в `MAX_CHAT_IDS`, но отсутствует в `TG_CHAT_MAP`, используется запасной `TG_CHAT_ID`.
-Если для отслеживаемого MAX-чата не найден ни маршрут в `TG_CHAT_MAP`, ни `TG_CHAT_ID`, сообщение не пересылается.
-
-Пример маршрутизации:
-
-```env
-MAX_CHAT_IDS=-71032535556121,-72646267836456
-TG_CHAT_ID=-1009999999999
-TG_CHAT_MAP=-71032535556121:-1001111111111,-72646267836456:-1002222222222
-```
-
-Многострочный вариант с комментариями:
-
-```env
-TG_CHAT_MAP="
-# родители
--71032535556121:-1001111111111,
-# класс
--72646267836456:-1002222222222
-"
-```
-
-## Получение ID чатов
-
-MAX chat id:
-
-1. Откройте [web.max.ru](https://web.max.ru).
-2. Перейдите в нужный чат.
-3. Возьмите ID из адресной строки.
-
-Telegram chat id:
-
-1. Для личного чата можно использовать бота, который показывает ваш Telegram ID.
-2. Для группы или канала добавьте туда своего Telegram-бота.
-3. Дайте боту права на отправку сообщений.
-4. Узнайте chat id группы или канала удобным для вас способом.
-
-## Запуск без Docker
-
-Установите зависимости:
+Требуются Python 3.11, аккаунт MAX и Telegram-бот от [@BotFather](https://t.me/BotFather).
 
 ```bash
 pip install -r requirements.txt
 ```
 
-Запустите бот:
+Создайте `.env`:
+
+```env
+MAX_TOKEN=token_from_max
+MAX_CHAT_IDS=-71032535556121,-72646267836456
+TG_BOT_TOKEN=telegram_bot_token
+TG_CHAT_ID=-1009999999999
+TG_CHAT_MAP=-71032535556121:-1001111111111
+MONITOR_ID=-1003333333333
+MONITOR_DEBUG=0
+MESSAGE_MAP_DB_PATH=./data/message-map.sqlite3
+```
+
+Запустите сервис:
 
 ```bash
 python starter.py
 ```
 
-По умолчанию приложение читает настройки из `.env`.
+## Конфигурация
 
-## Запуск через Docker Compose
+| Переменная | Назначение |
+|---|---|
+| `MAX_TOKEN` | Токен неофициального клиента MAX |
+| `MAX_CHAT_IDS` | MAX chat IDs через запятую; поддерживает строки и комментарии `#` |
+| `TG_BOT_TOKEN` | Токен Telegram-бота |
+| `TG_CHAT_ID` | Telegram target по умолчанию |
+| `TG_CHAT_MAP` | Маршруты `max_chat_id:telegram_chat_id` через запятую |
+| `MONITOR_ID` | Необязательный target служебных уведомлений |
+| `MONITOR_DEBUG` | `1` включает metadata-only диагностику каждого события |
+| `MESSAGE_MAP_DB_PATH` | SQLite mapping; локально по умолчанию `./data/message-map.sqlite3` |
+| `LOG_LEVEL` | `DEBUG`, `INFO`, `WARN` или `ERROR` |
 
-В репозитории есть `Dockerfile` и пример Compose-конфигурации `docker-compose.example.yml`.
-Рабочий `docker-compose.yml` считается локальным файлом окружения и не хранится в Git.
+Чат из `TG_CHAT_MAP` считается отслеживаемым без дублирования в `MAX_CHAT_IDS`. Для чата только из `MAX_CHAT_IDS` используется `TG_CHAT_ID`. Если target не найден, новое сообщение игнорируется.
 
-Сделайте его из примера:
+MAX chat id можно взять из URL на [web.max.ru](https://web.max.ru). ID приватного Telegram-канала обычно начинается с `-100`; боту нужны права на публикацию и удаление его сообщений.
+
+## Docker Compose
+
+Требуются Docker и Docker Compose v2. Рабочий `docker-compose.yml` локален и не хранится в Git.
 
 ```bash
 cp docker-compose.example.yml docker-compose.yml
-```
-
-После копирования при необходимости измените имя сервиса, `container_name`, `env_file` и `BOT_NAME`.
-Создайте `.env` или другой env-файл, указанный в `env_file`, и запустите сервис:
-
-```bash
 docker compose up -d --build maxtg_bot
-```
-
-Посмотреть состояние:
-
-```bash
 docker compose ps maxtg_bot
-```
-
-Посмотреть логи:
-
-```bash
 docker logs --tail 200 maxtg_bot
 ```
 
-После изменения кода пересоберите и пересоздайте сервис:
+Код копируется в image, поэтому после изменения исходников сервис нужно пересоздать:
 
 ```bash
 docker compose up -d --build --force-recreate maxtg_bot
 ```
 
-После изменения env-файла тоже пересоздайте сервис, чтобы Docker заново прочитал `env_file`:
+После изменения env-файла достаточно recreate без build:
 
 ```bash
 docker compose up -d --force-recreate maxtg_bot
 ```
 
+Каждый production-сервис использует отдельный named volume на `/data`. Обычные `up --force-recreate` и `docker compose down` сохраняют mapping; `docker compose down -v` удаляет его. Смена Compose project name создаёт другой набор volumes.
+
+## Редактирование и удаление
+
+- Синхронизация работает только для сообщений, созданных после включения mapping; backfill старой истории отсутствует.
+- Текст редактируется через `editMessageText`, подпись первого фото — через `editMessageCaption`.
+- Замена состава/самих вложений не поддерживается и не создаёт новое сообщение.
+- Повторные и устаревшие MAX-события не создают дубликаты; tombstone удаления не позволяет восстановить сообщение replay-событием.
+- Telegram ограничивает удаление большинства сообщений 48 часами. Временные ошибки повторяются до этого срока, постоянные завершаются как terminal failure.
+- Неоднозначный timeout после create не повторяет отправку автоматически: это защищает от дубля, но может потребовать ручной проверки.
+
+## Данные и резервное копирование
+
+SQLite хранит только IDs, revisions, fingerprints и служебные состояния — без текста, caption, attachment URL и токенов. Для работающей базы используйте SQLite backup API, а не обычное копирование файла вместе с WAL/SHM:
+
+```bash
+docker exec maxtg_bot python -c "import sqlite3; s=sqlite3.connect('/data/message-map.sqlite3'); d=sqlite3.connect('/data/message-map.backup.sqlite3'); s.backup(d); d.close(); s.close()"
+docker cp maxtg_bot:/data/message-map.backup.sqlite3 ./message-map.backup.sqlite3
+```
+
+Файлы `*.sqlite3` и их sidecar-файлы исключены из Git и Docker build context.
+
 ## Проверка
 
-1. Отправьте тестовое сообщение в отслеживаемый MAX-чат.
-2. Проверьте, что сообщение появилось в указанном Telegram-чате.
-3. Если настроен `MONITOR_ID`, проверьте сервисные уведомления.
+```bash
+python -m unittest discover -s tests
+docker compose config --quiet
+```
+
+Для ручной проверки отправьте новое сообщение в тестовый MAX-чат, дважды измените его и удалите. В Telegram должен измениться тот же post, а после удаления не должно остаться его частей.
+
+## Документация
+
+| Раздел | Содержание |
+|---|---|
+| [Конфигурация](#конфигурация) | Переменные окружения и маршрутизация |
+| [Docker Compose](#docker-compose) | Запуск, recreate и persistent volume |
+| [Редактирование и удаление](#редактирование-и-удаление) | Lifecycle и ограничения |
+| [Данные и резервное копирование](#данные-и-резервное-копирование) | SQLite и backup |
+
+## Ограничения
+
+- Клиент MAX неофициальный и может меняться без предупреждения.
+- Вложения кроме фото передаются как список необработанных файлов.
+- Для получения MAX-токена смотрите закреплённую инструкцию автора исходного проекта: [t.me/intchaserlive](https://t.me/intchaserlive).
+
+## Лицензия
+
+Отдельный файл лицензии в этом репозитории отсутствует; перед распространением проверьте условия исходного проекта.

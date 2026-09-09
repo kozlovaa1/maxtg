@@ -1,11 +1,17 @@
-from max import MaxClient as Client
-from filters import filters
-from classes import Message
-from telegram import send_to_telegram
-from routing import parse_max_chat_ids, parse_tg_chat_map, telegram_target_for
 import html
-import time, os
+import os
+from pathlib import Path
+import threading
+
 from dotenv import load_dotenv
+
+from max import MaxClient as Client
+from message_store import MessageStore
+from message_sync import MessageSynchronizer
+from monitor_throttle import is_login_token_error, should_send_login_token_alert
+from routing import parse_max_chat_ids, parse_tg_chat_map, telegram_target_for
+from telegram import send_monitor_message
+
 
 load_dotenv()
 
@@ -16,12 +22,21 @@ TG_BOT_TOKEN = os.getenv("TG_BOT_TOKEN")
 TG_CHAT_ID = os.getenv("TG_CHAT_ID")
 TG_CHAT_MAP, TG_CHAT_MAP_WARNINGS = parse_tg_chat_map(os.getenv("TG_CHAT_MAP"))
 TRACKED_MAX_CHAT_IDS = set(MAX_CHAT_IDS) | set(TG_CHAT_MAP)
-if not MAX_TOKEN or not TRACKED_MAX_CHAT_IDS or not TG_BOT_TOKEN or (not TG_CHAT_ID and not TG_CHAT_MAP):
-    print("Ошибка в .env, перепроверьтье")
 MONITOR_ID = os.getenv("MONITOR_ID")
 MONITOR_DEBUG = os.getenv("MONITOR_DEBUG", "").lower() in ("1", "true", "yes", "on")
 BOT_NAME = os.getenv("BOT_NAME", os.getenv("HOSTNAME", "maxtg"))
-client = Client(MAX_TOKEN)
+configured_message_map_path = os.getenv("MESSAGE_MAP_DB_PATH")
+MESSAGE_MAP_DB_PATH = configured_message_map_path or "./data/message-map.sqlite3"
+
+if configured_message_map_path is None and Path("/.dockerenv").exists():
+    print(
+        f"[{BOT_NAME}] level=WARN component=message_store "
+        "event=ephemeral_default_path path=./data/message-map.sqlite3",
+        flush=True,
+    )
+
+if not MAX_TOKEN or not TRACKED_MAX_CHAT_IDS or not TG_BOT_TOKEN or (not TG_CHAT_ID and not TG_CHAT_MAP):
+    print("Ошибка в .env, перепроверьтье", flush=True)
 
 for warning in MAX_CHAT_IDS_WARNINGS:
     print(
@@ -37,104 +52,69 @@ for warning in TG_CHAT_MAP_WARNINGS:
         flush=True,
     )
 
+
 def monitor_event(title: str, text: str = ""):
     title = f"[{BOT_NAME}] {title}"
     print(f"{title}: {text}" if text else title, flush=True)
+    if is_login_token_error(title, text) and not should_send_login_token_alert():
+        return
     if MONITOR_ID:
         body = f"<b>{html.escape(title)}</b>"
         if text:
             body += f"\n<pre>{html.escape(text)}</pre>"
-        send_to_telegram(TG_BOT_TOKEN, MONITOR_ID, body)
+        send_monitor_message(TG_BOT_TOKEN, MONITOR_ID, body)
+
 
 def monitor_debug(text: str):
-    if not MONITOR_DEBUG:
-        return
-    monitor_event("Max debug", text)
+    if MONITOR_DEBUG:
+        monitor_event("Max debug", text)
 
-def contact_name(user):
-    if not user:
-        return "MAX канал"
-    if user.contact.names:
-        return user.contact.names[0].name
-    return str(user.contact.id)
+
+def resolve_create_target(max_chat_id: int):
+    if max_chat_id not in TRACKED_MAX_CHAT_IDS:
+        return None, "ignored_not_in_MAX_CHAT_IDS"
+    target, route = telegram_target_for(max_chat_id, TG_CHAT_MAP, TG_CHAT_ID)
+    if target is None:
+        return None, "ignored_no_TG_TARGET"
+    return target, route
+
+
+message_store = MessageStore(MESSAGE_MAP_DB_PATH)
+message_store.initialize()
+client = Client(MAX_TOKEN)
+message_sync = MessageSynchronizer(
+    message_store,
+    TG_BOT_TOKEN,
+    resolve_create_target,
+    monitor_callback=monitor_event,
+    debug_callback=monitor_debug,
+)
+message_sync.start_reconciliation()
+
 
 @client.on_connect
 def onconnect():
-    if client.me != None:
-        print(f"Имя: {client.me.contact.names[0].name}, Номер: {client.me.contact.phone} | ID: {client.me.contact.id}")
+    if client.me is not None:
+        print(
+            f"Имя: {client.me.contact.names[0].name}, "
+            f"Номер: {client.me.contact.phone} | ID: {client.me.contact.id}"
+        )
+
 
 @client.on_error
 def onerror(key: str, text: str):
     monitor_event(f"Max problem: {key}", text)
 
 
-@client.on_message(filters.any())
-def onmessage(client: Client, message: Message):
-    tracked = message.chat.id in TRACKED_MAX_CHAT_IDS
-    has_sender = message.user is not None
-    tg_target = None
-    tg_route = "not_applicable"
-    if tracked:
-        tg_target, tg_route = telegram_target_for(message.chat.id, TG_CHAT_MAP, TG_CHAT_ID)
+@client.on_message_event
+def onmessage_event(active_client: Client, event):
+    message_sync.handle_event(active_client, event)
 
-    if not tracked:
-        routing = "ignored_not_in_MAX_CHAT_IDS"
-    elif tg_target is None:
-        routing = "ignored_no_TG_TARGET"
-    elif not has_sender:
-        routing = "forward_candidate_no_sender"
-    else:
-        routing = "forward_candidate"
-    monitor_debug(
-        "[debug] Max message: "
-        f"chat_id={message.chat.id}, "
-        f"status={message.status}, "
-        f"user_id={message.sender or 'unknown'}, "
-        f"has_text={message.text != ''}, "
-        f"attaches={len(message.attaches)}, "
-        f"tracked={tracked}, "
-        f"routing={routing}, "
-        f"tg_route={tg_route}, "
-        f"tg_target_set={tg_target is not None}"
-    )
-    if tracked and message.status != "REMOVED":
-        if tg_target is None:
-            return
-        msg_text = message.text or ""
-        msg_attaches = message.attaches or []
-        name = contact_name(message.user)
-        if "link" in message.kwargs.keys():
-            if "type" in message.kwargs["link"]:
-                if message.kwargs["link"]["type"] == "REPLY": # TODO
-                    ...
-                if message.kwargs["link"]["type"] == "FORWARD":
-                    forwarded_message = message.kwargs["link"].get("message", {})
-                    msg_text = forwarded_message.get("text", msg_text) or ""
-                    msg_attaches = forwarded_message.get("attaches", msg_attaches) or []
-                    forwarded_sender = forwarded_message.get("sender")
-                    forwarded_name = "MAX канал"
-                    if forwarded_sender:
-                        try:
-                            forwarded_msg_author = client.get_user(id=forwarded_sender, _f=1)
-                            forwarded_name = contact_name(forwarded_msg_author)
-                        except Exception as e:
-                            print(f"Forwarded author lookup failed: {e}", flush=True)
-                    name = f"{name}\n(Переслано: {forwarded_name})"
-
-        if msg_text != "" or msg_attaches != []:
-            send_to_telegram(
-                TG_BOT_TOKEN,
-                tg_target,
-                f"<b>{name}</b>\n{msg_text}" if msg_text != "" else f"<b>{name}</b>",
-                msg_attaches
-                # [attach['baseUrl'] for attach in msg_attaches if 'baseUrl' in attach]
-            )
-import threading
 
 try:
     client.run()
-except Exception as e:
-    monitor_event("Max startup failed", str(e))
+except Exception as error:
+    monitor_event("Max startup failed", str(error))
     raise
 
 threading.Event().wait()

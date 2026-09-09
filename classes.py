@@ -1,4 +1,5 @@
 import json, time
+from dataclasses import dataclass, field, replace
 from typing import Literal
 
 EMOJIS = Literal[
@@ -11,6 +12,121 @@ EMOJIS = Literal[
     '🗿','👀','👁️','🖤','❤️‍🩹','🛑','⛄','❓',
     '❗️'
 ]
+
+
+def _optional_int(value):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+CHAT_TYPE_UNKNOWN = "UNKNOWN"
+CHAT_TYPES = frozenset(("DIALOG", "CHAT", "CHANNEL"))
+
+
+def normalize_chat_type(value) -> str:
+    if not isinstance(value, str):
+        return CHAT_TYPE_UNKNOWN
+    normalized = value.strip().upper()
+    return normalized if normalized in CHAT_TYPES else CHAT_TYPE_UNKNOWN
+
+
+def chat_type_from_event_payload(payload: dict) -> tuple[str, str]:
+    chat_type = normalize_chat_type(payload.get("chatType"))
+    if chat_type != CHAT_TYPE_UNKNOWN:
+        return chat_type, "event_chatType"
+
+    chat = payload.get("chat")
+    if isinstance(chat, dict):
+        chat_type = normalize_chat_type(chat.get("type"))
+        if chat_type != CHAT_TYPE_UNKNOWN:
+            return chat_type, "event_chat"
+
+    return CHAT_TYPE_UNKNOWN, "unknown"
+
+
+@dataclass(frozen=True)
+class MaxMessageEvent:
+    event_type: str
+    opcode: int | None
+    cmd: int | None
+    seq: int | None
+    chat_id: int | None
+    chat_type: str
+    chat_type_source: str
+    message_id: str | None
+    time: int | None
+    update_time: int | None
+    sender: int | str | None
+    status: str | None
+    text: str | None
+    attaches: tuple[dict, ...]
+    message_data: dict = field(repr=False, compare=False)
+
+    @property
+    def revision(self):
+        return self.update_time if self.update_time is not None else self.time
+
+    @classmethod
+    def from_frame(cls, frame):
+        payload = frame.get("payload") if isinstance(frame, dict) else None
+        payload = payload if isinstance(payload, dict) else {}
+        message_data = payload.get("message")
+        message_data = dict(message_data) if isinstance(message_data, dict) else {}
+
+        status_value = message_data.get("status")
+        status = str(status_value).upper() if status_value is not None else None
+        chat_id = _optional_int(payload.get("chatId"))
+        chat_type, chat_type_source = chat_type_from_event_payload(payload)
+        raw_message_id = message_data.get("id")
+        message_id = str(raw_message_id) if raw_message_id is not None else None
+        message_time = _optional_int(message_data.get("time"))
+        update_time = _optional_int(message_data.get("updateTime"))
+        raw_attaches = message_data.get("attaches")
+        attaches = tuple(raw_attaches) if isinstance(raw_attaches, list) else ()
+
+        has_source_key = chat_id is not None and message_id is not None
+        if not has_source_key:
+            event_type = "unknown"
+        elif status == "REMOVED":
+            event_type = "removed"
+        elif status == "EDITED":
+            event_type = "edited"
+        elif status is None and message_time is not None:
+            event_type = "created"
+        else:
+            event_type = "unknown"
+
+        return cls(
+            event_type=event_type,
+            opcode=_optional_int(frame.get("opcode")) if isinstance(frame, dict) else None,
+            cmd=_optional_int(frame.get("cmd")) if isinstance(frame, dict) else None,
+            seq=_optional_int(frame.get("seq")) if isinstance(frame, dict) else None,
+            chat_id=chat_id,
+            chat_type=chat_type,
+            chat_type_source=chat_type_source,
+            message_id=message_id,
+            time=message_time,
+            update_time=update_time,
+            sender=message_data.get("sender"),
+            status=status,
+            text=message_data.get("text") if isinstance(message_data.get("text"), str) else None,
+            attaches=attaches,
+            message_data=message_data,
+        )
+
+    def with_chat_type(self, chat_type, source: str):
+        return replace(
+            self,
+            chat_type=normalize_chat_type(chat_type),
+            chat_type_source=source,
+        )
+
+    def to_message(self, client):
+        return Message(client, self.chat_id, **self.message_data)
 
 # region Name
 class Name:
@@ -101,13 +217,7 @@ class Chat:
 
         seq = client.seq
         client.websocket.send(json.dumps({"ver":11,"cmd":0,"seq":seq,"opcode":49,"payload":{"chatId":chat_id,"from":int(time.time()*1000),"forward":0,"backward":30,"getMessages":True}}))
-        while True:
-            r = client.websocket.recv()
-            recv = json.loads(r)
-            if recv["seq"] == seq and recv["opcode"] == 49:
-                break
-            else:
-                pass
+        recv = client._wait_for_response(seq, 49)
         
         payload = recv["payload"]
         if not recv["opcode"] in [150]:
@@ -132,7 +242,7 @@ class Chat:
 
 # region Message
 class Message:
-    def __init__(self, client, chatId: str, id, time, text="", type=None, sender=None, _f=0, **kwargs):
+    def __init__(self, client, chatId: str | None = None, id=None, time=None, text="", type=None, sender=None, _f=0, **kwargs):
         """
         Represents a message in a chat.
 

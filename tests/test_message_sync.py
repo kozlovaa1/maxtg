@@ -1,0 +1,548 @@
+from pathlib import Path
+from types import SimpleNamespace
+import tempfile
+import unittest
+
+from message_store import MessageStore
+from message_sync import (
+    MessageSynchronizer,
+    RenderedMessage,
+    classify_telegram_failure,
+    render_max_message,
+)
+from telegram import TelegramReceipt
+
+
+def event(event_type, revision=100, message_id="max-1", chat_id=10):
+    return SimpleNamespace(
+        event_type=event_type,
+        revision=revision,
+        message_id=message_id,
+        chat_id=chat_id,
+    )
+
+
+def rendered(content="content-new", media="media-a", has_content=True, attachments=()):
+    return RenderedMessage(
+        html="rendered-html",
+        attachments=tuple(attachments),
+        content_fingerprint=content,
+        media_fingerprint=media,
+        has_source_content=has_content,
+    )
+
+
+class MessageSynchronizerTest(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.temp_dir.name) / "map.sqlite3"
+        self.store = MessageStore(self.db_path, now_ms=lambda: 1000)
+        self.store._log_level = "ERROR"
+        self.store.initialize()
+        self.hydrated = []
+        self.routes = []
+        self.sent = []
+        self.edited_text = []
+        self.edited_caption = []
+        self.deleted = []
+        self.current_render = rendered()
+
+        def resolve_target(chat_id):
+            self.routes.append(chat_id)
+            return "-100-current", "mapped"
+
+        def hydrate(_client, max_event):
+            self.hydrated.append(max_event.event_type)
+            return object()
+
+        def render(_client, _message):
+            return self.current_render
+
+        def send_iter(_token, chat_id, html, attachments):
+            self.sent.append((chat_id, html, len(attachments)))
+            yield TelegramReceipt(
+                method="sendMessage",
+                ok=True,
+                message_ids=(501,),
+                telegram_sent_at=900,
+            )
+
+        def edit_text(_token, chat_id, message_id, html):
+            self.edited_text.append((chat_id, message_id, html))
+            return TelegramReceipt(method="editMessageText", ok=True, message_ids=(message_id,))
+
+        def edit_caption(_token, chat_id, message_id, html):
+            self.edited_caption.append((chat_id, message_id, html))
+            return TelegramReceipt(
+                method="editMessageCaption", ok=True, message_ids=(message_id,)
+            )
+
+        def delete_messages(_token, chat_id, message_ids):
+            message_ids = tuple(message_ids)
+            self.deleted.append((chat_id, message_ids))
+            return (
+                TelegramReceipt(method="deleteMessages", ok=True, message_ids=message_ids),
+            )
+
+        self.sync = MessageSynchronizer(
+            self.store,
+            "token",
+            resolve_target,
+            hydrate_message=hydrate,
+            render_message=render,
+            send_iter=send_iter,
+            edit_text=edit_text,
+            edit_caption=edit_caption,
+            delete_messages=delete_messages,
+            now_ms=lambda: 1000,
+            sleep=lambda _seconds: None,
+        )
+        self.sync._log_level = "ERROR"
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def seed_mapping(
+        self,
+        *,
+        message_id="max-1",
+        target="-100-stored",
+        revision=100,
+        content="content-old",
+        media="media-a",
+        editable_kind="text",
+        telegram_ids=(501,),
+        telegram_sent_at=900,
+    ):
+        reservation = self.store.reserve_create(
+            10, message_id, target, revision, content, media
+        )
+        self.assertTrue(reservation.reserved)
+        self.assertTrue(
+            self.store.checkpoint_create(
+                reservation.operation_id,
+                telegram_ids,
+                editable_message_id=telegram_ids[0],
+                editable_kind=editable_kind,
+                telegram_sent_at=telegram_sent_at,
+                final=True,
+            )
+        )
+
+    def test_create_is_persisted_and_replay_does_not_send_or_hydrate(self):
+        first = self.sync.handle_event(None, event("created"))
+        second = self.sync.handle_event(None, event("created"))
+
+        self.assertEqual("created", first.action)
+        self.assertEqual("ignored_duplicate", second.action)
+        self.assertEqual(1, len(self.sent))
+        self.assertEqual(["created"], self.hydrated)
+        record = self.store.get(10, "max-1")
+        self.assertEqual("active", record.sync_state)
+        self.assertEqual("-100-current", record.tg_chat_id)
+        self.assertEqual((501,), record.tg_message_ids)
+
+    def test_create_checkpoints_first_chunk_before_requesting_second(self):
+        observed_states = []
+
+        def send_iter(_token, _chat_id, _html, _attachments):
+            yield TelegramReceipt(
+                method="sendMediaGroup", ok=True, message_ids=(501, 502)
+            )
+            observed_states.append(self.store.get(10, "max-1").sync_state)
+            yield TelegramReceipt(method="sendPhoto", ok=True, message_ids=(503,))
+
+        self.sync.send_iter = send_iter
+
+        result = self.sync.handle_event(None, event("created"))
+
+        self.assertEqual("created", result.action)
+        self.assertEqual(["partial_create"], observed_states)
+        self.assertEqual((501, 502, 503), self.store.get(10, "max-1").tg_message_ids)
+
+    def test_ambiguous_later_create_chunk_keeps_confirmed_ids_without_resend(self):
+        def send_iter(_token, _chat_id, _html, _attachments):
+            yield TelegramReceipt(
+                method="sendMediaGroup", ok=True, message_ids=(501, 502)
+            )
+            yield TelegramReceipt(
+                method="sendPhoto",
+                ok=False,
+                error_kind="transport",
+                error_code="timeout",
+                ambiguous=True,
+            )
+
+        self.sync.send_iter = send_iter
+
+        failed = self.sync.handle_event(None, event("created"))
+        replay = self.sync.handle_event(None, event("created"))
+
+        self.assertEqual("uncertain_create", failed.sync_state)
+        self.assertEqual("ignored_duplicate", replay.action)
+        self.assertEqual((501, 502), self.store.get(10, "max-1").tg_message_ids)
+
+    def test_edit_text_uses_stored_target_without_route_lookup(self):
+        self.seed_mapping()
+
+        result = self.sync.handle_event(None, event("edited", revision=120))
+
+        self.assertEqual("edited", result.action)
+        self.assertEqual([("-100-stored", 501, "rendered-html")], self.edited_text)
+        self.assertEqual([], self.routes)
+        self.assertEqual("content-new", self.store.get(10, "max-1").content_fingerprint)
+
+    def test_edit_caption_selects_caption_method(self):
+        self.seed_mapping(editable_kind="caption", telegram_ids=(501, 502))
+
+        result = self.sync.handle_event(None, event("edited", revision=120))
+
+        self.assertEqual("edited", result.action)
+        self.assertEqual([("-100-stored", 501, "rendered-html")], self.edited_caption)
+        self.assertEqual([], self.edited_text)
+
+    def test_edit_caption_ignores_refreshed_photo_delivery_url(self):
+        original = render_max_message(
+            None,
+            SimpleNamespace(
+                text="caption-before",
+                attaches=(
+                    {
+                        "_type": "PHOTO",
+                        "photoId": 7001,
+                        "baseUrl": "https://cdn.example/photo/7001?signature=old",
+                    },
+                ),
+                user=None,
+                kwargs={},
+            ),
+        )
+        edited = render_max_message(
+            None,
+            SimpleNamespace(
+                text="caption-after",
+                attaches=(
+                    {
+                        "_type": "PHOTO",
+                        "photoId": 7001,
+                        "baseUrl": "https://cdn.example/photo/7001?signature=new",
+                    },
+                ),
+                user=None,
+                kwargs={},
+            ),
+        )
+        self.seed_mapping(
+            media=original.media_fingerprint,
+            editable_kind="caption",
+            telegram_ids=(501,),
+        )
+        self.current_render = edited
+
+        result = self.sync.handle_event(None, event("edited", revision=120))
+
+        self.assertEqual("edited", result.action)
+        self.assertEqual([("-100-stored", 501, edited.html)], self.edited_caption)
+
+    def test_edit_with_same_fingerprint_is_noop(self):
+        self.seed_mapping(content="content-new", media="media-a")
+
+        result = self.sync.handle_event(None, event("edited", revision=120))
+
+        self.assertEqual("ignored_duplicate", result.action)
+        self.assertEqual([], self.edited_text)
+        self.assertEqual(120, self.store.get(10, "max-1").max_revision)
+
+    def test_media_change_is_rejected_without_telegram_edit(self):
+        self.seed_mapping(media="media-a")
+        self.current_render = rendered(media="media-b")
+
+        result = self.sync.handle_event(None, event("edited", revision=120))
+
+        self.assertEqual("edit_rejected", result.action)
+        self.assertEqual("unsupported_media_change", result.error_code)
+        self.assertEqual([], self.edited_text)
+        record = self.store.get(10, "max-1")
+        self.assertEqual(120, record.max_revision)
+        self.assertEqual("media-a", record.media_fingerprint)
+
+    def test_empty_plain_text_edit_is_rejected(self):
+        self.seed_mapping()
+        self.current_render = rendered(has_content=False)
+
+        result = self.sync.handle_event(None, event("edited", revision=120))
+
+        self.assertEqual("edit_rejected", result.action)
+        self.assertEqual("empty_text", result.error_code)
+        self.assertEqual([], self.edited_text)
+
+    def test_remove_deletes_all_parts_using_stored_target_without_hydration(self):
+        self.seed_mapping(telegram_ids=(501, 502, 503), editable_kind="caption")
+
+        result = self.sync.handle_event(None, event("removed", revision=120))
+
+        self.assertEqual("deleted", result.action)
+        self.assertEqual([("-100-stored", (501, 502, 503))], self.deleted)
+        self.assertEqual([], self.hydrated)
+        self.assertEqual([], self.routes)
+        self.assertEqual("deleted", self.store.get(10, "max-1").sync_state)
+
+        replay = self.sync.handle_event(None, event("removed", revision=120))
+        self.assertEqual("ignored_duplicate", replay.action)
+        self.assertEqual(1, len(self.deleted))
+
+    def test_missing_edit_and_remove_do_not_hydrate_or_create(self):
+        edit_result = self.sync.handle_event(None, event("edited"))
+        remove_result = self.sync.handle_event(None, event("removed"))
+
+        self.assertEqual("ignored_missing_mapping", edit_result.action)
+        self.assertEqual("ignored_missing_mapping", remove_result.action)
+        self.assertEqual([], self.hydrated)
+        self.assertIsNone(self.store.get(10, "max-1"))
+
+    def test_unrouted_create_does_not_hydrate(self):
+        self.sync.resolve_target = lambda _chat_id: (None, "ignored_not_tracked")
+
+        result = self.sync.handle_event(None, event("created"))
+
+        self.assertEqual("ignored_no_route", result.action)
+        self.assertEqual([], self.hydrated)
+
+    def test_stale_edit_does_not_hydrate_or_call_telegram(self):
+        self.seed_mapping(revision=200)
+
+        result = self.sync.handle_event(None, event("edited", revision=150))
+
+        self.assertEqual("ignored_stale", result.action)
+        self.assertEqual([], self.hydrated)
+        self.assertEqual([], self.edited_text)
+
+    def test_failure_classification(self):
+        cases = (
+            (TelegramReceipt(method="x", ok=True), "converged"),
+            (
+                TelegramReceipt(
+                    method="x", ok=False, error_kind="transport", error_code="timeout"
+                ),
+                "transient",
+            ),
+            (
+                TelegramReceipt(method="x", ok=False, error_kind="api", error_code="telegram_429"),
+                "transient",
+            ),
+            (
+                TelegramReceipt(method="x", ok=False, error_kind="api", error_code="telegram_503"),
+                "transient",
+            ),
+            (
+                TelegramReceipt(
+                    method="x", ok=False, error_kind="api", error_code="message_cannot_be_deleted"
+                ),
+                "permanent",
+            ),
+        )
+        for receipt, expected in cases:
+            with self.subTest(error_code=receipt.error_code):
+                self.assertEqual(expected, classify_telegram_failure(receipt))
+
+    def test_edit_retries_transient_failures_and_honors_capped_retry_after(self):
+        self.seed_mapping()
+        sleeps = []
+        receipts = iter(
+            (
+                TelegramReceipt(
+                    method="editMessageText",
+                    ok=False,
+                    error_kind="api",
+                    error_code="telegram_429",
+                    retry_after=4,
+                ),
+                TelegramReceipt(
+                    method="editMessageText",
+                    ok=False,
+                    error_kind="api",
+                    error_code="telegram_500",
+                ),
+                TelegramReceipt(method="editMessageText", ok=True, message_ids=(501,)),
+            )
+        )
+        self.sync.edit_text = lambda *_args: next(receipts)
+        self.sync.sleep = sleeps.append
+
+        result = self.sync.handle_event(None, event("edited", revision=120))
+
+        self.assertEqual("edited", result.action)
+        self.assertEqual([4, 2], sleeps)
+        self.assertEqual("active", self.store.get(10, "max-1").sync_state)
+
+    def test_long_retry_after_is_scheduled_without_blocking_inline_retry(self):
+        self.seed_mapping()
+        calls = []
+        sleeps = []
+
+        def edit_text(*_args):
+            calls.append(True)
+            return TelegramReceipt(
+                method="editMessageText",
+                ok=False,
+                error_kind="api",
+                error_code="telegram_429",
+                retry_after=20,
+            )
+
+        self.sync.edit_text = edit_text
+        self.sync.sleep = sleeps.append
+
+        result = self.sync.handle_event(None, event("edited", revision=120))
+
+        self.assertEqual("edit_failed", result.action)
+        self.assertEqual(1, len(calls))
+        self.assertEqual([], sleeps)
+        self.assertEqual(21000, self.store.get(10, "max-1").next_retry_at)
+
+    def test_permanent_edit_failure_is_not_retried(self):
+        self.seed_mapping()
+        calls = []
+
+        def edit_text(*_args):
+            calls.append(True)
+            return TelegramReceipt(
+                method="editMessageText",
+                ok=False,
+                error_kind="api",
+                error_code="telegram_400",
+            )
+
+        self.sync.edit_text = edit_text
+
+        result = self.sync.handle_event(None, event("edited", revision=120))
+
+        self.assertEqual("edit_failed", result.action)
+        self.assertEqual(1, len(calls))
+        record = self.store.get(10, "max-1")
+        self.assertEqual(1, record.retry_count)
+        self.assertIsNone(record.next_retry_at)
+
+    def test_newer_edit_replaces_failed_pending_edit(self):
+        self.seed_mapping()
+        self.sync.edit_text = lambda *_args: TelegramReceipt(
+            method="editMessageText",
+            ok=False,
+            error_kind="api",
+            error_code="telegram_400",
+        )
+        self.current_render = rendered(content="failed-content")
+        self.sync.handle_event(None, event("edited", revision=120))
+        self.current_render = rendered(content="newer-content")
+        self.sync.edit_text = lambda *_args: TelegramReceipt(
+            method="editMessageText", ok=True, message_ids=(501,)
+        )
+
+        result = self.sync.handle_event(None, event("edited", revision=130))
+
+        self.assertEqual("edited", result.action)
+        record = self.store.get(10, "max-1")
+        self.assertEqual(130, record.max_revision)
+        self.assertEqual("newer-content", record.content_fingerprint)
+
+    def test_transient_delete_survives_restart_and_reconciliation_converges(self):
+        self.seed_mapping(telegram_sent_at=0)
+        now = [1000]
+        self.sync.now_ms = lambda: now[0]
+        self.sync.delete_messages = lambda *_args: (
+            TelegramReceipt(
+                method="deleteMessage",
+                ok=False,
+                error_kind="api",
+                error_code="telegram_500",
+            ),
+        )
+
+        failed = self.sync.handle_event(None, event("removed", revision=120))
+
+        self.assertEqual("delete_failed", failed.action)
+        scheduled = self.store.get(10, "max-1")
+        self.assertIsNotNone(scheduled.next_retry_at)
+        reopened = MessageStore(self.db_path, now_ms=lambda: now[0])
+        reopened._log_level = "ERROR"
+        reopened.initialize()
+        now[0] = scheduled.next_retry_at
+        reconciled_calls = []
+
+        def delete_success(_token, chat_id, message_ids):
+            reconciled_calls.append((chat_id, tuple(message_ids)))
+            return (
+                TelegramReceipt(
+                    method="deleteMessages", ok=True, message_ids=tuple(message_ids)
+                ),
+            )
+
+        restarted = MessageSynchronizer(
+            reopened,
+            "token",
+            lambda _chat_id: (None, "unused"),
+            delete_messages=delete_success,
+            now_ms=lambda: now[0],
+            sleep=lambda _seconds: None,
+        )
+        restarted._log_level = "ERROR"
+
+        results = restarted.reconcile_pending_deletes()
+
+        self.assertEqual(1, len(results))
+        self.assertEqual("deleted", results[0].action)
+        self.assertEqual([("-100-stored", (501,))], reconciled_calls)
+        self.assertEqual("deleted", reopened.get(10, "max-1").sync_state)
+
+    def test_expired_delete_is_terminal_without_http_and_not_reconciled_again(self):
+        self.seed_mapping(telegram_sent_at=0)
+        now = self.sync._DELETE_WINDOW_MS
+        self.sync.now_ms = lambda: now
+        calls = []
+        self.sync.delete_messages = lambda *_args: calls.append(True)
+
+        result = self.sync.handle_event(None, event("removed", revision=120))
+
+        self.assertEqual("delete_deadline_expired", result.error_code)
+        self.assertEqual([], calls)
+        record = self.store.get(10, "max-1")
+        self.assertEqual("delete_failed", record.sync_state)
+        self.assertIsNone(record.next_retry_at)
+        self.assertEqual((), self.sync.reconcile_pending_deletes())
+
+    def test_reconciliation_never_resends_uncertain_create(self):
+        reservation = self.store.reserve_create(
+            10, "max-uncertain", "-100-stored", 100, "content", "media"
+        )
+        self.store.mark_create_uncertain(reservation.operation_id, "timeout")
+        self.sent.clear()
+
+        results = self.sync.reconcile_pending_deletes()
+
+        self.assertEqual((), results)
+        self.assertEqual([], self.sent)
+        self.assertEqual(
+            "uncertain_create", self.store.get(10, "max-uncertain").sync_state
+        )
+
+    def test_monitor_alerts_for_same_failure_are_throttled(self):
+        self.seed_mapping()
+        alerts = []
+        self.sync.monitor_callback = lambda title, text: alerts.append((title, text))
+        self.sync.edit_text = lambda *_args: TelegramReceipt(
+            method="editMessageText",
+            ok=False,
+            error_kind="api",
+            error_code="telegram_400",
+        )
+        self.current_render = rendered(content="failed-content")
+
+        self.sync.handle_event(None, event("edited", revision=120))
+        self.sync.handle_event(None, event("edited", revision=120))
+
+        self.assertEqual(1, len(alerts))
+        self.assertNotIn("rendered-html", str(alerts))
+
+
+if __name__ == "__main__":
+    unittest.main()

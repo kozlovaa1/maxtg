@@ -8,4 +8,10 @@ services:
       - .env
     environment:
       BOT_NAME: maxtg_bot
+      MESSAGE_MAP_DB_PATH: /data/message-map.sqlite3
+    volumes:
+      - maxtg_data:/data
     restart: unless-stopped
+
+volumes:
+  maxtg_data:

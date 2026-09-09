@@ -98,3 +98,29 @@ def telegram_target_for(
         return fallback_chat_id.strip(), "fallback_TG_CHAT_ID"
 
     return None, "missing_target"
+
+
+def telegram_create_target_for(
+    max_chat_id: int,
+    chat_type: str | None,
+    route_map: dict[int, str],
+    tracked_max_chat_ids: set[int],
+    fallback_chat_id: str | None,
+    private_chat_id: str | None,
+) -> tuple[str | None, str]:
+    if max_chat_id in route_map:
+        return route_map[max_chat_id], "mapped"
+
+    normalized_chat_type = chat_type.strip().upper() if isinstance(chat_type, str) else "UNKNOWN"
+    if normalized_chat_type == "DIALOG" and private_chat_id and private_chat_id.strip():
+        return private_chat_id.strip(), "private_dialog"
+
+    if max_chat_id in tracked_max_chat_ids:
+        target, route = telegram_target_for(max_chat_id, {}, fallback_chat_id)
+        if target is None:
+            return None, "ignored_no_TG_TARGET"
+        return target, route
+
+    if normalized_chat_type == "UNKNOWN":
+        return None, "ignored_unknown_chat_type"
+    return None, "ignored_not_tracked"
