@@ -43,6 +43,26 @@ def rendered(content="content-new", media="media-a", has_content=True, attachmen
     )
 
 
+def user(contact_id, name):
+    return SimpleNamespace(
+        contact=SimpleNamespace(
+            id=contact_id,
+            names=[SimpleNamespace(name=name)],
+        )
+    )
+
+
+def message(sender, sender_name, chat_id=10):
+    return SimpleNamespace(
+        sender=sender,
+        user=user(sender, sender_name),
+        chat=SimpleNamespace(id=chat_id),
+        text="message text",
+        attaches=(),
+        kwargs={},
+    )
+
+
 class MessageSynchronizerTest(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -56,6 +76,7 @@ class MessageSynchronizerTest(unittest.TestCase):
         self.edited_text = []
         self.edited_caption = []
         self.deleted = []
+        self.render_chat_types = []
         self.current_render = rendered()
 
         def resolve_target(client, max_event):
@@ -66,7 +87,8 @@ class MessageSynchronizerTest(unittest.TestCase):
             self.hydrated.append(max_event.event_type)
             return object()
 
-        def render(_client, _message):
+        def render(_client, _message, _chat_type="UNKNOWN"):
+            self.render_chat_types.append(_chat_type)
             return self.current_render
 
         def send_iter(_token, chat_id, html, attachments):
@@ -349,10 +371,12 @@ class MessageSynchronizerTest(unittest.TestCase):
             ),
         )
 
-        failed = self.sync.handle_event(None, event("created", chat_type="DIALOG"))
+        failed = self.sync.handle_event(None, event("created"))
 
         self.assertEqual("create_failed", failed.sync_state)
         self.assertEqual("-100-private", self.store.get(10, "max-1").tg_chat_id)
+        self.assertEqual("DIALOG", self.store.get(10, "max-1").source_chat_type)
+        self.assertEqual(["DIALOG"], self.render_chat_types)
 
         retry_sends = []
 
@@ -373,8 +397,47 @@ class MessageSynchronizerTest(unittest.TestCase):
         self.assertEqual(["-100-private"], retry_sends)
         self.assertEqual("edited", edited.action)
         self.assertEqual("deleted", removed.action)
+        self.assertEqual(["DIALOG", "DIALOG", "DIALOG"], self.render_chat_types)
         self.assertEqual([("-100-private", 501, "rendered-html")], self.edited_text)
         self.assertEqual([("-100-private", (501,))], self.deleted)
+
+    def test_render_dialog_incoming_message_shows_sender_and_self(self):
+        client = SimpleNamespace(me=user(1, "Я"))
+
+        result = render_max_message(
+            client,
+            message(2, "Алиса"),
+            "DIALOG",
+        )
+
+        self.assertEqual("<b>От: Алиса → Кому: Я</b>\nmessage text", result.html)
+
+    def test_render_dialog_outgoing_message_shows_cached_peer(self):
+        class Client:
+            def __init__(self):
+                self.me = user(1, "Я")
+                self.calls = []
+
+            def get_user(self, *, chat_id, _f):
+                self.calls.append((chat_id, _f))
+                return user(2, "Алиса")
+
+        client = Client()
+        outgoing = message(1, "Я", chat_id=99)
+
+        first = render_max_message(client, outgoing, "DIALOG")
+        second = render_max_message(client, outgoing, "DIALOG")
+
+        self.assertEqual("<b>От: Я → Кому: Алиса</b>\nmessage text", first.html)
+        self.assertEqual(first.html, second.html)
+        self.assertEqual([(99, 1)], client.calls)
+
+    def test_render_group_message_keeps_sender_only(self):
+        client = SimpleNamespace(me=user(1, "Я"))
+
+        result = render_max_message(client, message(2, "Алиса"), "CHAT")
+
+        self.assertEqual("<b>Алиса</b>\nmessage text", result.html)
 
     def test_lifecycle_log_has_route_and_type_metadata_without_message_content(self):
         self.sync._log_level = "DEBUG"

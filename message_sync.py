@@ -67,6 +67,37 @@ def _contact_name(user):
     return str(user.contact.id)
 
 
+def _same_contact_id(left, right) -> bool:
+    return left is not None and right is not None and str(left) == str(right)
+
+
+def _dialog_header(client, message, sender_name: str) -> str:
+    me = getattr(client, "me", None)
+    if not me:
+        return sender_name
+
+    me_id = getattr(getattr(me, "contact", None), "id", None)
+    if not _same_contact_id(getattr(message, "sender", None), me_id):
+        return f"От: {sender_name} → Кому: {_contact_name(me)}"
+
+    chat_id = getattr(getattr(message, "chat", None), "id", None)
+    if chat_id is None:
+        return sender_name
+
+    peer_names = getattr(client, "_dialog_peer_names", None)
+    if not isinstance(peer_names, dict):
+        peer_names = {}
+        client._dialog_peer_names = peer_names
+    peer_name = peer_names.get(chat_id)
+    if peer_name is None:
+        try:
+            peer_name = _contact_name(client.get_user(chat_id=chat_id, _f=1))
+        except Exception:
+            return sender_name
+        peer_names[chat_id] = peer_name
+    return f"От: {sender_name} → Кому: {peer_name}"
+
+
 def _fingerprint(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
@@ -98,7 +129,7 @@ def _media_identity(attachments: list[dict]) -> list[dict]:
     ]
 
 
-def render_max_message(client, message) -> RenderedMessage:
+def render_max_message(client, message, chat_type="UNKNOWN") -> RenderedMessage:
     message_text = message.text or ""
     message_attachments = list(message.attaches or [])
     name = _contact_name(message.user)
@@ -116,6 +147,9 @@ def render_max_message(client, message) -> RenderedMessage:
             except Exception:
                 forwarded_name = "MAX канал"
         name = f"{name}\n(Переслано: {forwarded_name})"
+
+    if chat_type == "DIALOG":
+        name = _dialog_header(client, message, name)
 
     has_source_content = bool(message_text or message_attachments)
     rendered_html = f"<b>{name}</b>"
@@ -151,7 +185,7 @@ class MessageSynchronizer:
         bot_token: str,
         resolve_target: Callable[[object, object], tuple[str | None, str]],
         hydrate_message: Callable = lambda client, event: event.to_message(client),
-        render_message: Callable = render_max_message,
+        render_message: Callable[[object, object, str], RenderedMessage] = render_max_message,
         send_iter: Callable = iter_send_to_telegram,
         edit_text: Callable = edit_telegram_text,
         edit_caption: Callable = edit_telegram_caption,
@@ -383,7 +417,17 @@ class MessageSynchronizer:
         if target is None:
             return self._result(event, "ignored_no_route", "not_tracked", False, tg_route=tg_route)
 
-        rendered = self.render_message(client, self.hydrate_message(client, event))
+        render_chat_type = (
+            "DIALOG"
+            if tg_route == "private_dialog"
+            or (mapping is not None and mapping.source_chat_type == "DIALOG")
+            else event.chat_type
+        )
+        rendered = self.render_message(
+            client,
+            self.hydrate_message(client, event),
+            render_chat_type,
+        )
         if not rendered.has_source_content:
             return self._result(event, "ignored_empty", "not_tracked", False, tg_route=tg_route)
         reservation = self.store.reserve_create(
@@ -393,6 +437,7 @@ class MessageSynchronizer:
             event.revision,
             rendered.content_fingerprint,
             rendered.media_fingerprint,
+            source_chat_type=render_chat_type,
         )
         if not reservation.reserved:
             return self._result(
@@ -518,7 +563,16 @@ class MessageSynchronizer:
         if mapping.editable_tg_message_id is None or mapping.editable_kind not in ("text", "caption"):
             return self._reject_edit(event, mapping, "missing_edit_target")
 
-        rendered = self.render_message(client, self.hydrate_message(client, event))
+        render_chat_type = (
+            "DIALOG"
+            if mapping.source_chat_type == "DIALOG" or event.chat_type == "DIALOG"
+            else "UNKNOWN"
+        )
+        rendered = self.render_message(
+            client,
+            self.hydrate_message(client, event),
+            render_chat_type,
+        )
         media_identity_matches = rendered.media_fingerprint == mapping.media_fingerprint
         if mapping.editable_kind == "caption":
             self._log_fix(

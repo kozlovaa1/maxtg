@@ -11,8 +11,9 @@ from typing import Callable
 from uuid import uuid4
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 _ERROR_CODE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,80}$")
+_SOURCE_CHAT_TYPES = frozenset(("DIALOG", "CHAT", "CHANNEL", "UNKNOWN"))
 
 
 class MessageStoreError(RuntimeError):
@@ -39,6 +40,7 @@ class MessageRecord:
     max_revision: int | None
     content_fingerprint: str | None
     media_fingerprint: str | None
+    source_chat_type: str
     pending_content_fingerprint: str | None
     pending_media_fingerprint: str | None
     source_state: str
@@ -113,7 +115,10 @@ class MessageStore:
                     f"message store schema {current_version} is newer than supported {SCHEMA_VERSION}"
                 )
             if current_version == 0:
-                self._create_schema_v1(connection)
+                self._create_schema_v2(connection)
+                connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            elif current_version == 1:
+                self._migrate_v1_to_v2(connection)
                 connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             connection.commit()
         except sqlite3.Error as error:
@@ -139,7 +144,7 @@ class MessageStore:
         return recovered
 
     @staticmethod
-    def _create_schema_v1(connection):
+    def _create_schema_v2(connection):
         connection.execute(
             """
             CREATE TABLE message_map (
@@ -153,6 +158,7 @@ class MessageStore:
                 max_revision INTEGER,
                 content_fingerprint TEXT,
                 media_fingerprint TEXT,
+                source_chat_type TEXT NOT NULL DEFAULT 'UNKNOWN',
                 pending_content_fingerprint TEXT,
                 pending_media_fingerprint TEXT,
                 source_state TEXT NOT NULL,
@@ -172,6 +178,13 @@ class MessageStore:
         connection.execute(
             "CREATE INDEX message_map_due_delete_idx "
             "ON message_map(source_state, sync_state, next_retry_at)"
+        )
+
+    @staticmethod
+    def _migrate_v1_to_v2(connection):
+        connection.execute(
+            "ALTER TABLE message_map "
+            "ADD COLUMN source_chat_type TEXT NOT NULL DEFAULT 'UNKNOWN'"
         )
 
     @staticmethod
@@ -218,6 +231,7 @@ class MessageStore:
             max_revision=row["max_revision"],
             content_fingerprint=row["content_fingerprint"],
             media_fingerprint=row["media_fingerprint"],
+            source_chat_type=row["source_chat_type"],
             pending_content_fingerprint=row["pending_content_fingerprint"],
             pending_media_fingerprint=row["pending_media_fingerprint"],
             source_state=row["source_state"],
@@ -271,10 +285,14 @@ class MessageStore:
         revision,
         content_fingerprint,
         media_fingerprint,
+        source_chat_type="UNKNOWN",
     ):
         max_chat_id = int(max_chat_id)
         max_message_id = self._normalize_message_id(max_message_id)
         revision = self._normalize_revision(revision)
+        source_chat_type = str(source_chat_type).upper()
+        if source_chat_type not in _SOURCE_CHAT_TYPES:
+            source_chat_type = "UNKNOWN"
         now = self._now_ms()
 
         def reserve(connection):
@@ -301,10 +319,10 @@ class MessageStore:
                     """
                     INSERT INTO message_map (
                         max_chat_id, max_message_id, tg_chat_id, tg_message_ids_json,
-                        max_revision, content_fingerprint, media_fingerprint,
+                        max_revision, content_fingerprint, media_fingerprint, source_chat_type,
                         source_state, sync_state, pending_action, pending_chunk,
                         operation_id, retry_count, created_at, updated_at
-                    ) VALUES (?, ?, ?, '[]', ?, ?, ?, 'present', 'creating', 'create', 0, ?, 0, ?, ?)
+                    ) VALUES (?, ?, ?, '[]', ?, ?, ?, ?, 'present', 'creating', 'create', 0, ?, 0, ?, ?)
                     """,
                     (
                         max_chat_id,
@@ -313,6 +331,7 @@ class MessageStore:
                         revision,
                         content_fingerprint,
                         media_fingerprint,
+                        source_chat_type,
                         operation_id,
                         now,
                         now,

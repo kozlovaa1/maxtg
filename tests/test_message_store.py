@@ -53,6 +53,37 @@ class MessageStoreTest(unittest.TestCase):
         with closing(sqlite3.connect(self.db_path)) as connection:
             self.assertEqual(SCHEMA_VERSION, connection.execute("PRAGMA user_version").fetchone()[0])
 
+    def test_v1_database_is_migrated_without_losing_lifecycle_schema(self):
+        with closing(sqlite3.connect(self.db_path)) as connection:
+            connection.execute("ALTER TABLE message_map DROP COLUMN source_chat_type")
+            connection.execute("PRAGMA user_version = 1")
+
+        migrated = MessageStore(self.db_path, now_ms=lambda: self.now)
+        migrated._log_level = "ERROR"
+        migrated.initialize()
+
+        with closing(sqlite3.connect(self.db_path)) as connection:
+            columns = [row[1] for row in connection.execute("PRAGMA table_info(message_map)")]
+            version = connection.execute("PRAGMA user_version").fetchone()[0]
+        self.assertIn("source_chat_type", columns)
+        self.assertEqual(SCHEMA_VERSION, version)
+
+    def test_create_persists_source_chat_type_without_message_content(self):
+        reservation = self.store.reserve_create(
+            10,
+            "max-dialog",
+            "-10020",
+            100,
+            "content-hash",
+            "media-hash",
+            source_chat_type="dialog",
+        )
+
+        record = self.store.get(10, "max-dialog")
+
+        self.assertTrue(reservation.reserved)
+        self.assertEqual("DIALOG", record.source_chat_type)
+
     def test_future_schema_is_rejected_without_wiping_database(self):
         with closing(sqlite3.connect(self.db_path)) as connection:
             connection.execute("PRAGMA user_version = 99")
@@ -80,7 +111,7 @@ class MessageStoreTest(unittest.TestCase):
             connection.execute("CREATE TABLE partial_schema (value TEXT)")
             raise RuntimeError("migration failed")
 
-        with mock.patch.object(MessageStore, "_create_schema_v1", side_effect=fail_after_ddl):
+        with mock.patch.object(MessageStore, "_create_schema_v2", side_effect=fail_after_ddl):
             with self.assertRaises(RuntimeError):
                 store.initialize()
 
@@ -291,6 +322,7 @@ class MessageStoreTest(unittest.TestCase):
 
         self.assertNotIn("text", columns)
         self.assertNotIn("caption", columns)
+        self.assertIn("source_chat_type", columns)
         self.assertEqual("unclassified_error", stored[0])
         self.assertNotIn(secret_text, json.dumps(stored))
 
