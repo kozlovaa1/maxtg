@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>MAX · Декодер токена</title>
+<style>
+:root{color-scheme:dark;font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:#0b101b;color:#edf2fb;font-size:16px}*{box-sizing:border-box}body{margin:0;min-height:100vh;background:radial-gradient(ellipse at 80% 0,#1a2a45 0,transparent 42%),#0b101b}main{max-width:860px;margin:auto;padding:3rem 1.25rem 5rem}header{display:flex;align-items:center;justify-content:space-between;gap:1rem;border-bottom:1px solid #2b374a;padding-bottom:1.2rem}.brand{font-weight:750;letter-spacing:.02em}.brand span{color:#7db8ff}.pill{font-size:.82rem;font-weight:650;color:#a2e8c9;border:1px solid #31574b;border-radius:999px;padding:.38rem .75rem}h1{font-size:clamp(2.1rem,6vw,3.4rem);line-height:1.05;letter-spacing:-.045em;margin:3rem 0 1rem;max-width:650px}p{line-height:1.6;color:#aebdd1}.lead{max-width:620px;font-size:1.07rem;margin-bottom:2rem}.card{background:#121c2a;border:1px solid #303d50;border-radius:16px;padding:1.5rem;box-shadow:0 16px 40px #0003}.card+.card{margin-top:1rem}.label{display:block;font-size:.95rem;font-weight:700;margin-bottom:.5rem}.hint{font-size:.88rem;margin:.35rem 0 1rem;color:#9cacbf}textarea,input[type=password],input[type=text]{font:inherit;color:#edf2fb;background:#0b1421;border:1px solid #3c4c62;border-radius:9px;width:100%;padding:.85rem;outline:none}textarea:focus,input:focus,button:focus-visible{outline:2px solid #80baff;outline-offset:2px}textarea{min-height:180px;resize:vertical;font: .88rem/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;overflow-wrap:anywhere}.actions{display:flex;gap:.7rem;align-items:center;flex-wrap:wrap;margin-top:1rem}button,.file{font:inherit;font-size:.92rem;font-weight:700;border-radius:9px;padding:.75rem 1.05rem;cursor:pointer;border:1px solid #465870;background:#1b2b40;color:#ecf3ff}.primary{background:#8abaff;color:#0a182b;border-color:#8abaff}.file input{max-width:220px;font-size:.85rem}.file{font-weight:500;display:flex;align-items:center;gap:.6rem}.clear{background:transparent}.status{min-height:1.5em;font-size:.9rem;color:#ffb8b8;margin:.8rem 0 0}.result{display:none}.result.visible{display:block}.result-head{display:flex;align-items:center;gap:.6rem;margin:0 0 .5rem;font-size:1.05rem}.dot{height:.55rem;width:.55rem;background:#79ddb4;border-radius:50%}.token-row{display:flex;gap:.6rem;align-items:stretch}.token-row input{font: .9rem ui-monospace,SFMono-Regular,Consolas,monospace;min-width:0}.token-row button{white-space:nowrap}.note{border-left:2px solid #648fd0;padding-left:1rem;margin-top:2rem;font-size:.93rem}footer{margin-top:2.5rem;color:#75869e;font-size:.85rem}@media(max-width:540px){main{padding-top:1.5rem}.card{padding:1rem}.token-row{flex-wrap:wrap}.token-row button{flex:1}.file{width:100%;flex-wrap:wrap}h1{margin-top:2rem}}
+</style>
+</head>
+<body>
+<main>
+<header><div class="brand"><span>MAX</span> / token decoder</div><div class="pill">Обработка на устройстве</div></header>
+<h1>Токен из сообщения MAX</h1>
+<p class="lead">Вставьте запрос входа или ответ авторизации WebSocket либо откройте сохранённый бинарный кадр. Страница найдёт токен и покажет его только вам.</p>
+<section class="card" aria-labelledby="input-title">
+<label id="input-title" class="label" for="source">Сообщение WebSocket</label>
+<p class="hint">Поддерживаются HEX, Base64 и JSON. Для бинарного файла используйте кнопку ниже.</p>
+<textarea id="source" spellcheck="false" autocomplete="off" placeholder="Вставьте HEX, Base64 или JSON"></textarea>
+<div class="actions"><button class="primary" id="decode" type="button">Найти токен</button><label class="file">Или файл <input id="file" type="file" aria-label="Выбрать бинарный кадр"></label><button class="clear" id="clear" type="button">Очистить</button></div>
+<p id="status" class="status" role="status" aria-live="polite"></p>
+</section>
+<section class="card result" id="result" aria-labelledby="result-title">
+<h2 class="result-head" id="result-title"><span class="dot"></span>Токен найден</h2>
+<p class="hint">Сохраните токен как <code>MAX_TOKEN</code>.</p>
+<div class="token-row"><input id="token" type="password" readonly aria-label="Токен MAX" autocomplete="off"><button id="show" type="button">Показать</button><button id="copy" type="button">Копировать</button></div>
+<p class="hint" id="copy-status" aria-live="polite"></p>
+</section>
+<p class="note">Выберите исходящий запрос входа после обновления страницы или ответ на подтверждение кода. Сообщения запроса кода содержат временный токен — эта страница его не выдаёт. Данные никуда не отправляются; подключение к сети не требуется.</p>
+<footer>Токен даёт доступ к аккаунту. Не отправляйте его другим и закройте страницу после использования.</footer>
+</main>
+<script>
+'use strict';
+(() => {
+const MAX = 16 * 1024 * 1024;
+function unpack(input) {
+  const b = input, v = new DataView(b.buffer, b.byteOffset, b.byteLength); let p = 0;
+  const need = n => { if (n < 0 || p + n > b.length) throw Error('Повреждённые данные MessagePack.'); };
+  const take = n => { need(n); const out = b.subarray(p, p+n); p += n; return out; };
+  const u = n => { need(n); let x; if(n===1)x=v.getUint8(p); else if(n===2)x=v.getUint16(p); else if(n===4)x=v.getUint32(p); else x=v.getBigUint64(p); p+=n; return x; };
+  const signed = n => { need(n); let x; if(n===1)x=v.getInt8(p); else if(n===2)x=v.getInt16(p); else if(n===4)x=v.getInt32(p); else x=v.getBigInt64(p); p+=n; return x; };
+  const str = n => new TextDecoder('utf-8',{fatal:true}).decode(take(n));
+  const array = (n,d) => { if(n > b.length) throw Error('Слишком большой массив.'); return Array.from({length:n},()=>read(d+1)); };
+  const map = (n,d) => { if(n > b.length) throw Error('Слишком большой объект.'); const o=Object.create(null); for(let i=0;i<n;i++){const k=read(d+1); if(typeof k !== 'string') throw Error('Неподдерживаемый ключ MessagePack.'); o[k]=read(d+1);} return o; };
+  const ext = n => { u(1); take(n); return null; };
+  function read(d=0) {
+    if(d > 100) throw Error('Слишком глубокая структура.'); const c=u(1);
+    if(c<=0x7f)return c; if(c>=0xe0)return c-256;
+    if((c&0xe0)===0xa0)return str(c&31); if((c&0xf0)===0x90)return array(c&15,d); if((c&0xf0)===0x80)return map(c&15,d);
+    switch(c){case 0xc0:return null; case 0xc2:return false;case 0xc3:return true;
+      case 0xc4:return take(u(1));case 0xc5:return take(u(2));case 0xc6:return take(u(4));
+      case 0xc7:return ext(u(1));case 0xc8:return ext(u(2));case 0xc9:return ext(u(4));
+      case 0xca:need(4);{const n=v.getFloat32(p);p+=4;return n;} case 0xcb:need(8);{const n=v.getFloat64(p);p+=8;return n;}
+      case 0xcc:return u(1);case 0xcd:return u(2);case 0xce:return u(4);case 0xcf:return u(8);
+      case 0xd0:return signed(1);case 0xd1:return signed(2);case 0xd2:return signed(4);case 0xd3:return signed(8);
+      case 0xd4:return ext(1);case 0xd5:return ext(2);case 0xd6:return ext(4);case 0xd7:return ext(8);case 0xd8:return ext(16);
+      case 0xd9:return str(u(1));case 0xda:return str(u(2));case 0xdb:return str(u(4));
+      case 0xdc:return array(u(2),d);case 0xdd:return array(u(4),d);case 0xde:return map(u(2),d);case 0xdf:return map(u(4),d);
+      default:throw Error('Неизвестный формат MessagePack.');}
+  }
+  const result=read(); if(p!==b.length)throw Error('Лишние данные после MessagePack.'); return result;
+}
+function decompress(b, limit){
+  if(limit > MAX)throw Error('Распакованные данные слишком велики.');
+  const out=new Uint8Array(limit); let i=0,j=0;
+  const len = base => {let n=base;if(base===15){let x;do{if(i>=b.length)throw Error('Повреждённый LZ4.');x=b[i++];n+=x;}while(x===255);}return n;};
+  while(i<b.length){const t=b[i++], literals=len(t>>4);if(i+literals>b.length||j+literals>limit)throw Error('Повреждённый LZ4.');out.set(b.subarray(i,i+literals),j);i+=literals;j+=literals;if(i===b.length)break;if(i+2>b.length)throw Error('Повреждённый LZ4.');const offset=b[i]|b[i+1]<<8;i+=2;if(!offset||offset>j)throw Error('Повреждённый LZ4.');const count=len(t&15)+4;if(j+count>limit)throw Error('Повреждённый LZ4.');for(let k=0;k<count;k++){out[j]=out[j-offset];j++;}}
+  return out.subarray(0,j);
+}
+function decodeBytes(bytes){
+  if(bytes.length>MAX)throw Error('Файл слишком большой.'); if(bytes.length<10)throw Error('Кадр MAX слишком короткий.');
+  const v=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength), size=v.getUint32(6), n=size&0xffffff, ratio=size>>>24;
+  if(n!==bytes.length-10)throw Error('Длина кадра MAX не совпадает с заголовком.');
+  const opcode=v.getUint16(4),cmd=v.getUint8(1);
+  if(!((opcode===18&&cmd===1)||(opcode===19&&cmd===0)))throw Error('Нужен успешный ответ подтверждения кода (opcode 18) или исходящий запрос входа (opcode 19).');
+  const body=bytes.subarray(10);return {opcode,cmd,payload:unpack(ratio?decompress(body,n*ratio):body)};
+}
+function parseText(s){
+  s=s.trim();if(!s)throw Error('Вставьте ответ или выберите файл.');if(s.length>MAX*3)throw Error('Ответ слишком большой.');
+  if(s.startsWith('{')){try{return JSON.parse(s);}catch{throw Error('Не удалось разобрать JSON.');}}
+  let hex=s.replace(/\b0x/gi,'').replace(/[\s,:-]/g,'');
+  if(hex.length>=20 && hex.length%2===0 && /^[0-9a-f]+$/i.test(hex))return decodeBytes(Uint8Array.from(hex.match(/../g),x=>parseInt(x,16)));
+  const base=s.replace(/\s/g,'').replace(/-/g,'+').replace(/_/g,'/');
+  try{const raw=atob(base);return decodeBytes(Uint8Array.from(raw,c=>c.charCodeAt(0)));}catch(e){if(e instanceof DOMException)throw Error('Используйте HEX, Base64 или JSON.');throw e;}
+}
+function tokenFrom(obj){const p=obj && typeof obj==='object' && obj.payload && typeof obj.payload==='object'?obj.payload:obj;const token=obj?.opcode===19&&obj?.cmd===0?p?.token:p?.tokenAttrs?.LOGIN?.token;if(typeof token!=='string'||!token)throw Error('Итоговый токен LOGIN не найден. Проверьте выбранное сообщение.');return token;}
+globalThis.MAXDecoder={decodeBytes,parseText,tokenFrom};
+if(typeof document==='undefined')return;
+const $=id=>document.getElementById(id), source=$('source'), file=$('file'), token=$('token'), status=$('status'), result=$('result');
+function resetResult(){token.value='';token.type='password';$('show').textContent='Показать';$('copy-status').textContent='';result.classList.remove('visible');}
+$('decode').addEventListener('click',async()=>{resetResult();status.textContent='';try{let obj;if(file.files.length){if(file.files[0].size>MAX)throw Error('Файл слишком большой.');obj=decodeBytes(new Uint8Array(await file.files[0].arrayBuffer()));}else obj=parseText(source.value);token.value=tokenFrom(obj);result.classList.add('visible');}catch(e){status.textContent=e.message||'Не удалось обработать ответ.';}});
+source.addEventListener('input',()=>{file.value='';resetResult();status.textContent='';});file.addEventListener('change',()=>{source.value='';resetResult();status.textContent='';});
+$('show').addEventListener('click',()=>{const visible=token.type==='text';token.type=visible?'password':'text';$('show').textContent=visible?'Показать':'Скрыть';});
+$('copy').addEventListener('click',async()=>{try{await navigator.clipboard.writeText(token.value);$('copy-status').textContent='Скопировано.';}catch{token.type='text';$('show').textContent='Скрыть';token.focus();token.select();$('copy-status').textContent='Выделено. Скопируйте вручную.';}});
+$('clear').addEventListener('click',()=>{source.value='';file.value='';resetResult();status.textContent='';source.focus();});
+})();
+</script>
+</body>
+</html>

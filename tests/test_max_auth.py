@@ -1,8 +1,10 @@
 import json
+import struct
 import sys
 import types
 import unittest
 from unittest.mock import patch
+import msgpack
 
 websockets_module = types.ModuleType("websockets")
 websockets_sync_module = types.ModuleType("websockets.sync")
@@ -27,10 +29,24 @@ class FakeWebsocket:
         self.sent.append(payload)
 
     def recv(self):
-        return self.responses.pop(0)
+        payload = msgpack.packb(json.loads(self.responses.pop(0))["payload"], use_bin_type=True)
+        return struct.pack(">BBHHI", 11, 1, 0, 0, len(payload)) + payload
 
 
 class MaxAuthTest(unittest.TestCase):
+    def test_connect_accepts_nested_profile_contact(self):
+        websocket = FakeWebsocket([
+            json.dumps({"payload": {"ok": True}}),
+            json.dumps({"payload": {"profile": {"contact": {"id": 7}}, "chats": []}}),
+        ])
+        client = MaxClient(token="test-token")
+
+        with patch("max.connect", return_value=websocket):
+            client.connect()
+
+        self.assertEqual(7, client.me.contact.id)
+        self.assertTrue(client._connected)
+
     def test_connect_caches_normalized_chat_types_from_login(self):
         websocket = FakeWebsocket(
             [

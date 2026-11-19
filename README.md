@@ -4,6 +4,8 @@
 
 Проект основан на [chsrdev/maxtg](https://github.com/chsrdev/maxtg). Один образ можно запускать несколькими Compose-сервисами: у каждого свои токены, маршруты и база соответствий сообщений.
 
+Клиент подключается к `wss://api.oneme.ru/websocket` и обрабатывает бинарные сообщения MAX с MessagePack и LZ4.
+
 ## Возможности
 
 - Текст, одиночные изображения и фотоальбомы любого размера.
@@ -16,6 +18,8 @@
 ## Быстрый запуск
 
 Требуются Python 3.11, аккаунт MAX и Telegram-бот от [@BotFather](https://t.me/BotFather).
+
+Получите `MAX_TOKEN` по [инструкции](docs/max-token.md): сообщение авторизации можно обработать в [декодере](https://ak-net.ru/max-token-decoder) в браузере.
 
 ```bash
 pip install -r requirements.txt
@@ -111,8 +115,11 @@ docker cp maxtg_bot:/data/message-map.backup.sqlite3 ./message-map.backup.sqlite
 
 ## Проверка
 
+Для проверки декодера нужен Node.js.
+
 ```bash
 python -m unittest discover -s tests
+node tests/test_token_decoder.js
 docker compose config --quiet
 ```
 
@@ -122,6 +129,7 @@ docker compose config --quiet
 
 | Раздел | Содержание |
 |---|---|
+| [Получение MAX_TOKEN](docs/max-token.md) | Авторизация и использование декодера |
 | [Конфигурация](#конфигурация) | Переменные окружения и маршрутизация |
 | [Docker Compose](#docker-compose) | Запуск, recreate и persistent volume |
 | [Редактирование и удаление](#редактирование-и-удаление) | Lifecycle и ограничения |
@@ -131,7 +139,7 @@ docker compose config --quiet
 
 - Клиент MAX неофициальный и может меняться без предупреждения.
 - Вложения кроме фото передаются как список необработанных файлов.
-- Для получения MAX-токена смотрите закреплённую инструкцию автора исходного проекта: [t.me/intchaserlive](https://t.me/intchaserlive).
+- Авторизация и бинарный протокол MAX неофициальны и могут измениться.
 
 ## Лицензия
 

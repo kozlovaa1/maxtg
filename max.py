@@ -7,6 +7,7 @@ import threading
 import websockets
 import time
 from uuid import uuid4
+from max_transport import BinaryWebSocket
 from classes import *
 from errors import *
 
@@ -396,7 +397,7 @@ class MaxClient:
     @property
     def seq(self):
         current_seq = self._seq
-        self._seq += 1
+        self._seq = (self._seq + 1) % 65536
         return current_seq
     
     # region cid
@@ -478,7 +479,7 @@ class MaxClient:
             ("Cache-Control", "no-cache"),
             ("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/117.0.0.0 Safari/537.36")
         ]
-        self.websocket = connect("wss://ws-api.oneme.ru/websocket", additional_headers=headers)
+        self.websocket = BinaryWebSocket(connect("wss://api.oneme.ru/websocket", additional_headers=headers))
         self._advance_connection_generation("connect")
         self.websocket.send(self.user_agent)
         self._read_websocket_frame()
@@ -509,7 +510,10 @@ class MaxClient:
             details = self._auth_failure_details(response)
             self._report_error("max-auth", f"Max auth/connect failed: {details}", cooldown=0)
             raise RuntimeError(f"Max auth/connect failed: {details}")
-        usr = User(self, p['profile'])
+        profile = p['profile']
+        if isinstance(profile, dict) and isinstance(profile.get('contact'), dict):
+            profile = profile['contact']
+        usr = User(self, profile)
         self.me = usr
         self._cache_login_chat_types(p.get("chats"))
         self._connected = True
