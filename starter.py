@@ -4,7 +4,7 @@ import sys, os
 import datetime
 import html
 from telegram import send_monitor_message
-from monitor_throttle import is_login_token_error, should_send_login_token_alert
+from monitor_throttle import CrashAlertThrottle, is_login_token_error, should_send_login_token_alert
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -17,6 +17,7 @@ def run_with_restart():
     startup_reported = False
     restart_delay = 3
     max_restart_delay = 300
+    crash_alert_throttle = CrashAlertThrottle()
     while True:
         try:
             print(f"[{datetime.datetime.now()}] Запуск main.py...")
@@ -48,7 +49,7 @@ def run_with_restart():
             should_send_crash_alert = not (
                 is_login_token_error(stderr_text) and not should_send_login_token_alert()
             )
-            if MONITOR_ID != "" and restart_alarm and should_send_crash_alert:
+            if MONITOR_ID and restart_alarm and should_send_crash_alert and crash_alert_throttle.should_send(time.monotonic()):
                 send_monitor_message(
                     TG_BOT_TOKEN,
                     MONITOR_ID,
@@ -57,6 +58,7 @@ def run_with_restart():
             if restart_alarm:
                 restart_alarm = False
             print(f"[{datetime.datetime.now()}] Скрипт упал (код: {exit_code}). Перезапуск через {restart_delay} секунд...")
+            print(f"[{BOT_NAME}] [FIX] crash_details: {stderr_text}", flush=True)
             time.sleep(restart_delay)
             restart_delay = min(restart_delay * 2, max_restart_delay)
                 

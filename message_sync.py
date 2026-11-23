@@ -14,6 +14,7 @@ from telegram import (
     delete_telegram_messages,
     edit_telegram_caption,
     edit_telegram_text,
+    get_telegram_chat_type,
     iter_send_to_telegram,
 )
 
@@ -194,6 +195,8 @@ class MessageSynchronizer:
         debug_callback: Callable | None = None,
         now_ms: Callable[[], int] | None = None,
         sleep: Callable[[float], None] = time.sleep,
+        get_chat_type: Callable = get_telegram_chat_type,
+        manual_delete_callback: Callable | None = None,
     ):
         self.store = store
         self.bot_token = bot_token
@@ -208,6 +211,8 @@ class MessageSynchronizer:
         self.debug_callback = debug_callback
         self.now_ms = now_ms or (lambda: int(time.time() * 1000))
         self.sleep = sleep
+        self.get_chat_type = get_chat_type
+        self.manual_delete_callback = manual_delete_callback
         self._alert_last = {}
         self._reconciliation_stop = threading.Event()
         self._reconciliation_thread = None
@@ -737,11 +742,21 @@ class MessageSynchronizer:
         deadline = self._delete_deadline(record)
         attempt = 0
         receipt_for_delay = None
+        receipts = ()
+        channel_confirmed = False
         while True:
-            if self.now_ms() >= deadline:
-                classification = "permanent"
-                error_code = "delete_deadline_expired"
-                break
+            if self.now_ms() >= deadline and not channel_confirmed:
+                chat_type, lookup_error = self.get_chat_type(self.bot_token, record.tg_chat_id)
+                if lookup_error is not None:
+                    classification = classify_telegram_failure(lookup_error)
+                    receipt_for_delay = lookup_error
+                    error_code = self._error_code(lookup_error)
+                    break
+                if chat_type != "channel":
+                    classification = "permanent"
+                    error_code = "delete_deadline_expired"
+                    break
+                channel_confirmed = True
             attempt += 1
             receipts = self.delete_messages(
                 self.bot_token,
@@ -771,7 +786,9 @@ class MessageSynchronizer:
         next_retry_at = None
         if classification == "transient":
             delay = self._scheduled_retry_delay(receipt_for_delay, total_attempts)
-            next_retry_at = min(self.now_ms() + delay * 1000, deadline)
+            next_retry_at = self.now_ms() + delay * 1000
+            if self.now_ms() < deadline:
+                next_retry_at = min(next_retry_at, deadline)
         self.store.mark_delete_failed(
             reservation.operation_id,
             error_code,
@@ -779,6 +796,22 @@ class MessageSynchronizer:
             next_retry_at=next_retry_at,
         )
         self._alert_failure(event, "delete", error_code)
+        if classification == "permanent" and self.manual_delete_callback:
+            confirmed_ids = {
+                message_id for receipt in receipts
+                if classify_telegram_failure(receipt) == "converged"
+                for message_id in receipt.message_ids
+            }
+            remaining_ids = tuple(
+                message_id for message_id in record.tg_message_ids
+                if message_id not in confirmed_ids
+            )
+            if remaining_ids:
+                try:
+                    self.manual_delete_callback(record.tg_chat_id, remaining_ids)
+                except Exception as error:
+                    self._log("ERROR", "manual_delete_notification_failed",
+                              error_class=error.__class__.__name__)
         return self._result(
             event,
             "delete_failed",

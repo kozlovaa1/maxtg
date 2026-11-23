@@ -2,6 +2,18 @@ import os
 import time
 
 
+class CrashAlertThrottle:
+    def __init__(self, cooldown_seconds: int = 3600):
+        self.cooldown_seconds = cooldown_seconds
+        self.last_sent = None
+
+    def should_send(self, now: float) -> bool:
+        if self.last_sent is not None and now - self.last_sent < self.cooldown_seconds:
+            return False
+        self.last_sent = now
+        return True
+
+
 def should_send_login_token_alert(cooldown_seconds: int = 3600) -> bool:
     path = "/tmp/maxtg_login_token_alert_last"
     now = time.time()

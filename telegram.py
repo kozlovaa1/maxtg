@@ -3,12 +3,24 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import os
+import re
 from typing import Any, Iterable
 
 import requests
 
 
 TELEGRAM_HTTP_TIMEOUT = (5, 30)
+
+
+def telegram_post_link(chat_id, message_id):
+    target = str(chat_id).strip()
+    if isinstance(message_id, bool) or not isinstance(message_id, int) or message_id <= 0:
+        return None
+    if re.fullmatch(r"-100[1-9][0-9]*", target):
+        return f"https://t.me/c/{target[4:]}/{message_id}"
+    if re.fullmatch(r"@[A-Za-z0-9_]{5,32}", target):
+        return f"https://t.me/{target[1:]}/{message_id}"
+    return None
 
 
 @dataclass(frozen=True)
@@ -133,6 +145,20 @@ def _failure_receipt(response: _TelegramResponse) -> TelegramReceipt:
         error_code=response.error_code,
         retry_after=response.retry_after,
         ambiguous=response.ambiguous,
+    )
+
+
+def get_telegram_chat_type(bot_token: str, chat_id):
+    response = _telegram_request(bot_token, "getChat", {"chat_id": chat_id})
+    if not response.ok:
+        return None, _failure_receipt(response)
+    if isinstance(response.result, dict):
+        chat_type = response.result.get("type")
+        if chat_type in ("private", "group", "supergroup", "channel"):
+            return chat_type, None
+    return None, TelegramReceipt(
+        method="getChat", ok=False, error_kind="invalid_result",
+        error_code="invalid_chat_result", ambiguous=True,
     )
 
 

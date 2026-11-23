@@ -10,7 +10,7 @@ from message_store import MessageStore
 from message_sync import MessageSynchronizer
 from monitor_throttle import is_login_token_error, should_send_login_token_alert
 from routing import parse_max_chat_ids, parse_tg_chat_map, telegram_create_target_for
-from telegram import send_monitor_message
+from telegram import send_monitor_message, send_to_telegram, telegram_post_link
 
 
 load_dotenv()
@@ -77,6 +77,23 @@ def monitor_debug(text: str):
         monitor_event("Max debug", text)
 
 
+def notify_manual_delete(chat_id, message_ids):
+    if not TG_PRIVATE_CHAT_ID:
+        return
+    for message_id in message_ids:
+        link = telegram_post_link(chat_id, message_id)
+        if not link:
+            print(f"[{BOT_NAME}] level=WARN event=manual_delete_link_unavailable", flush=True)
+            continue
+        receipts = send_to_telegram(
+            TG_BOT_TOKEN, TG_PRIVATE_CHAT_ID,
+            f"Сообщение удалено в MAX, но бот не смог удалить публикацию в Telegram. "
+            f"Пожалуйста, удалите её вручную:\n{link}",
+        )
+        if not receipts or any(not receipt.ok for receipt in receipts):
+            print(f"[{BOT_NAME}] level=ERROR event=manual_delete_notification_failed", flush=True)
+
+
 def resolve_create_target(active_client: Client, event):
     chat_type = event.chat_type
     chat_type_source = event.chat_type_source
@@ -116,6 +133,7 @@ message_sync = MessageSynchronizer(
     resolve_create_target,
     monitor_callback=monitor_event,
     debug_callback=monitor_debug,
+    manual_delete_callback=notify_manual_delete,
 )
 message_sync.start_reconciliation()
 
@@ -142,7 +160,7 @@ def onmessage_event(active_client: Client, event):
 try:
     client.run()
 except Exception as error:
-    monitor_event("Max startup failed", str(error))
+    print(f"[{BOT_NAME}] Max startup failed: {error}", flush=True)
     raise
 
 threading.Event().wait()

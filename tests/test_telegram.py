@@ -24,6 +24,23 @@ def message(message_id, date=1234):
 
 
 class TelegramAdapterTest(unittest.TestCase):
+    def test_post_links_for_channel_ids_and_usernames(self):
+        self.assertEqual("https://t.me/c/123456/239", telegram.telegram_post_link("-100123456", 239))
+        self.assertEqual("https://t.me/example_channel/239", telegram.telegram_post_link("@example_channel", 239))
+        self.assertIsNone(telegram.telegram_post_link("123456", 239))
+        self.assertIsNone(telegram.telegram_post_link("@bad/name", 239))
+
+    @mock.patch("telegram.requests.post")
+    def test_get_chat_type_validates_response(self, post):
+        post.return_value = FakeResponse({"ok": True, "result": {"type": "channel"}})
+        self.assertEqual(("channel", None), telegram.get_telegram_chat_type("token", "chat"))
+        self.assertEqual("getChat", post.call_args.args[0].rsplit("/", 1)[-1])
+
+        post.return_value = FakeResponse({"ok": True, "result": {}})
+        chat_type, error = telegram.get_telegram_chat_type("token", "chat")
+        self.assertIsNone(chat_type)
+        self.assertEqual("invalid_chat_result", error.error_code)
+
     def successful_post(self, url, data, timeout):
         method = url.rsplit("/", 1)[-1]
         if method == "sendMediaGroup":

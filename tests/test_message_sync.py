@@ -324,6 +324,17 @@ class MessageSynchronizerTest(unittest.TestCase):
         self.assertEqual("ignored_duplicate", replay.action)
         self.assertEqual(1, len(self.deleted))
 
+    def test_group_create_then_remove_deletes_forwarded_message(self):
+        created = self.sync.handle_event(None, event("created", chat_type="CHAT"))
+        self.sync.resolve_target = lambda *_args: self.fail("remove must use stored target")
+
+        removed = self.sync.handle_event(None, event("removed", revision=120, chat_type="CHAT"))
+
+        self.assertEqual("created", created.action)
+        self.assertEqual("deleted", removed.action)
+        self.assertEqual([("-100-current", (501,))], self.deleted)
+        self.assertEqual("deleted", self.store.get(10, "max-1").sync_state)
+
     def test_missing_edit_and_remove_do_not_hydrate_or_create(self):
         edit_result = self.sync.handle_event(None, event("edited"))
         remove_result = self.sync.handle_event(None, event("removed"))
@@ -661,6 +672,7 @@ class MessageSynchronizerTest(unittest.TestCase):
         self.seed_mapping(telegram_sent_at=0)
         now = self.sync._DELETE_WINDOW_MS
         self.sync.now_ms = lambda: now
+        self.sync.get_chat_type = lambda *_args: ("private", None)
         calls = []
         self.sync.delete_messages = lambda *_args: calls.append(True)
 
@@ -672,6 +684,77 @@ class MessageSynchronizerTest(unittest.TestCase):
         self.assertEqual("delete_failed", record.sync_state)
         self.assertIsNone(record.next_retry_at)
         self.assertEqual((), self.sync.reconcile_pending_deletes())
+
+    def test_expired_channel_delete_is_attempted_and_uses_stored_target(self):
+        self.seed_mapping(telegram_sent_at=0)
+        self.sync.now_ms = lambda: self.sync._DELETE_WINDOW_MS + 1
+        self.sync.get_chat_type = lambda *_args: ("channel", None)
+
+        result = self.sync.handle_event(None, event("removed", revision=120, chat_type="CHAT"))
+
+        self.assertEqual("deleted", result.action)
+        self.assertEqual([("-100-stored", (501,))], self.deleted)
+
+    def test_expired_channel_lookup_failure_is_retried(self):
+        self.seed_mapping(telegram_sent_at=0)
+        now = [self.sync._DELETE_WINDOW_MS + 1]
+        self.sync.now_ms = lambda: now[0]
+        self.store._now_ms = lambda: now[0]
+        self.sync.get_chat_type = lambda *_args: (None, TelegramReceipt(
+            method="getChat", ok=False, error_kind="transport", error_code="timeout"
+        ))
+
+        result = self.sync.handle_event(None, event("removed", revision=120))
+        self.assertEqual("delete_failed", result.action)
+        self.assertEqual([], self.deleted)
+        now[0] = self.store.get(10, "max-1").next_retry_at
+        self.sync.get_chat_type = lambda *_args: ("channel", None)
+
+        self.assertEqual("deleted", self.sync.reconcile_pending_deletes()[0].action)
+        self.assertEqual([("-100-stored", (501,))], self.deleted)
+
+    def test_expired_channel_delete_rejection_is_terminal(self):
+        self.seed_mapping(telegram_sent_at=0)
+        self.sync.now_ms = lambda: self.sync._DELETE_WINDOW_MS + 1
+        self.sync.get_chat_type = lambda *_args: ("channel", None)
+        self.sync.delete_messages = lambda *_args: (TelegramReceipt(
+            method="deleteMessage", ok=False, error_kind="api",
+            error_code="message_cannot_be_deleted",
+        ),)
+
+        result = self.sync.handle_event(None, event("removed", revision=120))
+
+        self.assertEqual("delete_failed", result.action)
+        self.assertEqual("message_cannot_be_deleted", result.error_code)
+        self.assertIsNone(self.store.get(10, "max-1").next_retry_at)
+
+    def test_permanent_delete_failure_alerts_for_unconfirmed_parts(self):
+        self.seed_mapping(telegram_ids=(501, 502), editable_kind="caption")
+        alerts = []
+        self.sync.manual_delete_callback = lambda target, ids: alerts.append((target, ids))
+        self.sync.delete_messages = lambda *_args: (
+            TelegramReceipt(method="deleteMessage", ok=True, message_ids=(501,)),
+            TelegramReceipt(method="deleteMessage", ok=False, message_ids=(502,),
+                            error_kind="api", error_code="message_cannot_be_deleted"),
+        )
+
+        result = self.sync.handle_event(None, event("removed", revision=120))
+
+        self.assertEqual("delete_failed", result.action)
+        self.assertEqual([("-100-stored", (502,))], alerts)
+
+    def test_transient_delete_failure_does_not_request_manual_deletion(self):
+        self.seed_mapping()
+        alerts = []
+        self.sync.manual_delete_callback = lambda *args: alerts.append(args)
+        self.sync.delete_messages = lambda *_args: (
+            TelegramReceipt(method="deleteMessage", ok=False, error_kind="transport",
+                            error_code="timeout"),
+        )
+
+        self.sync.handle_event(None, event("removed", revision=120))
+
+        self.assertEqual([], alerts)
 
     def test_reconciliation_never_resends_uncertain_create(self):
         reservation = self.store.reserve_create(
