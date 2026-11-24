@@ -226,6 +226,13 @@ def _caption_with_unhandled(caption: str, attachments: Iterable[dict]) -> tuple[
     return caption, photos
 
 
+def fits_telegram_message(html: str, attachments: Iterable[dict]) -> bool:
+    content, photos = _caption_with_unhandled(html, attachments)
+    limit = 1024 if photos else 4096
+    # Count the HTML and entities too, so the check errs on the side of omitting the title.
+    return len(content.encode("utf-16-le", errors="surrogatepass")) // 2 <= limit
+
+
 def _send_photo_chunk(bot_token: str, chat_id, caption: str, photos: list[dict]):
     if len(photos) == 1:
         payload = {"chat_id": chat_id, "photo": photos[0]["baseUrl"]}

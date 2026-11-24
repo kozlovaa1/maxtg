@@ -57,8 +57,9 @@ class MaxAuthTest(unittest.TestCase):
                             "profile": {"id": 7},
                             "chats": [
                                 {"id": 10, "type": "dialog"},
-                                {"id": 11, "type": "CHAT"},
+                                {"id": 11, "type": "CHAT", "title": " Test group "},
                                 {"id": 12, "type": "unsupported"},
+                                {"id": 13, "type": "CHANNEL", "title": "Test channel"},
                             ],
                         }
                     }
@@ -71,7 +72,10 @@ class MaxAuthTest(unittest.TestCase):
         with patch("max.connect", return_value=websocket):
             client.connect()
 
-        self.assertEqual({10: "DIALOG", 11: "CHAT"}, client._chat_types)
+        self.assertEqual({10: "DIALOG", 11: "CHAT", 13: "CHANNEL"}, client._chat_types)
+        self.assertEqual("Test group", client.get_cached_chat_title(11))
+        self.assertEqual("Test channel", client.get_cached_chat_title(13))
+        self.assertIsNone(client.get_cached_chat_title(10))
 
     def test_connect_reports_auth_response_without_profile(self):
         websocket = FakeWebsocket(

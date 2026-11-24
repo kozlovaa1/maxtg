@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+from html import escape
 import json
 import os
 import threading
@@ -14,6 +15,7 @@ from telegram import (
     delete_telegram_messages,
     edit_telegram_caption,
     edit_telegram_text,
+    fits_telegram_message,
     get_telegram_chat_type,
     iter_send_to_telegram,
 )
@@ -134,6 +136,7 @@ def render_max_message(client, message, chat_type="UNKNOWN") -> RenderedMessage:
     message_text = message.text or ""
     message_attachments = list(message.attaches or [])
     name = _contact_name(message.user)
+    forwarded_header = ""
     link = message.kwargs.get("link") if isinstance(message.kwargs, dict) else None
     if isinstance(link, dict) and link.get("type") == "FORWARD":
         forwarded_message = link.get("message")
@@ -147,15 +150,23 @@ def render_max_message(client, message, chat_type="UNKNOWN") -> RenderedMessage:
                 forwarded_name = _contact_name(client.get_user(id=forwarded_sender, _f=1))
             except Exception:
                 forwarded_name = "MAX канал"
-        name = f"{name}\n(Переслано: {forwarded_name})"
+        forwarded_header = f"\n(Переслано: {forwarded_name})"
 
     if chat_type == "DIALOG":
-        name = _dialog_header(client, message, name)
+        name = _dialog_header(client, message, name + forwarded_header)
+        forwarded_header = ""
 
     has_source_content = bool(message_text or message_attachments)
-    rendered_html = f"<b>{name}</b>"
-    if message_text:
-        rendered_html += f"\n{message_text}"
+    body = f"\n{message_text}" if message_text else ""
+    rendered_html = f"<b>{name}{forwarded_header}</b>{body}"
+    if chat_type != "DIALOG":
+        chat_id = getattr(getattr(message, "chat", None), "id", None)
+        get_title = getattr(client, "get_cached_chat_title", None)
+        title = get_title(chat_id) if get_title is not None else None
+        if title:
+            with_title = f"<b>{name} · {escape(title)}{forwarded_header}</b>{body}"
+            if fits_telegram_message(with_title, message_attachments):
+                rendered_html = with_title
     canonical_media = json.dumps(
         _media_identity(message_attachments),
         ensure_ascii=False,

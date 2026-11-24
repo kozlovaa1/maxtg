@@ -450,6 +450,46 @@ class MessageSynchronizerTest(unittest.TestCase):
 
         self.assertEqual("<b>Алиса</b>\nmessage text", result.html)
 
+    def test_render_group_and_channel_escape_chat_title(self):
+        client = SimpleNamespace(get_cached_chat_title=lambda chat_id: "A & <B>")
+        for chat_type in ("CHAT", "CHANNEL"):
+            with self.subTest(chat_type=chat_type):
+                rendered = render_max_message(client, message(2, "Алиса"), chat_type)
+                self.assertEqual("<b>Алиса · A &amp; &lt;B&gt;</b>\nmessage text", rendered.html)
+
+    def test_render_keeps_sender_when_chat_title_would_overflow_caption(self):
+        client = SimpleNamespace(get_cached_chat_title=lambda chat_id: "Group " * 20)
+        photo_message = message(2, "Алиса")
+        photo_message.text = "x" * 1000
+        photo_message.attaches = [{"_type": "PHOTO", "baseUrl": "https://example.test/image"}]
+
+        rendered = render_max_message(client, photo_message, "CHAT")
+
+        self.assertEqual(f"<b>Алиса</b>\n{photo_message.text}", rendered.html)
+
+    def test_title_is_used_for_photo_create_and_edit(self):
+        client = SimpleNamespace(get_cached_chat_title=lambda chat_id: "Тестовая группа")
+        source = message(2, "Алиса")
+        source.attaches = [{"_type": "PHOTO", "baseUrl": "https://example.test/image"}]
+        self.sync.hydrate_message = lambda client, event: source
+        self.sync.render_message = render_max_message
+        sent = []
+
+        def send_photo(token, chat_id, html, attachments):
+            sent.append(html)
+            yield TelegramReceipt(method="sendPhoto", ok=True, message_ids=(501,))
+
+        self.sync.send_iter = send_photo
+        self.sync.handle_event(client, event("created", chat_type="CHAT"))
+        source.text = "edited text"
+        self.sync.handle_event(client, event("edited", revision=120))
+
+        self.assertEqual(["<b>Алиса · Тестовая группа</b>\nmessage text"], sent)
+        self.assertEqual(
+            [("-100-current", 501, "<b>Алиса · Тестовая группа</b>\nedited text")],
+            self.edited_caption,
+        )
+
     def test_lifecycle_log_has_route_and_type_metadata_without_message_content(self):
         self.sync._log_level = "DEBUG"
         self.current_render = RenderedMessage(

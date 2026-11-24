@@ -59,6 +59,7 @@ class MaxClient:
         self._connection_generation = 0
         self._receive_queue = deque()
         self._chat_types = {}
+        self._chat_titles = {}
         configured_log_level = os.getenv("LOG_LEVEL", "INFO").upper()
         self._log_level = configured_log_level if configured_log_level in self._LOG_LEVELS else "INFO"
         self._bot_name = os.getenv("BOT_NAME", os.getenv("HOSTNAME", "maxtg"))
@@ -290,7 +291,22 @@ class MaxClient:
                 chat_id = None
             if self._cache_chat_type(chat_id, chat.get("type"), "login"):
                 cached += 1
+                self._cache_chat_title(chat_id, chat)
         self._log("DEBUG", "chat_type_login_cache_loaded", cached=cached)
+
+    def _cache_chat_title(self, chat_id, chat):
+        if chat_id is None or "title" not in chat:
+            return
+        title = chat["title"]
+        if isinstance(title, str) and title.strip():
+            self._chat_titles[chat_id] = title.strip()
+        else:
+            self._chat_titles.pop(chat_id, None)
+
+    def get_cached_chat_title(self, chat_id):
+        if self._chat_types.get(chat_id) in ("CHAT", "CHANNEL"):
+            return self._chat_titles.get(chat_id)
+        return None
 
     def _event_with_cached_chat_type(self, event):
         if event.chat_type != CHAT_TYPE_UNKNOWN or event.chat_id is None:
@@ -385,6 +401,7 @@ class MaxClient:
             return CHAT_TYPE_UNKNOWN, "lookup_unknown"
 
         self._cache_chat_type(chat_id, chat_type, "lookup")
+        self._cache_chat_title(chat_id, response["payload"]["chat"])
         self._log(
             "INFO",
             "chat_type_lookup_completed",
@@ -685,6 +702,10 @@ class MaxClient:
             case 128:
                 try:
                     event = self._event_with_cached_chat_type(MaxMessageEvent.from_frame(recv))
+                    if isinstance(payload, dict):
+                        chat = payload.get("chat")
+                        if isinstance(chat, dict):
+                            self._cache_chat_title(event.chat_id, chat)
                     self._log_message_event_probe(recv, event)
                     if self._on_message_event:
                         self._on_message_event(self, event)
