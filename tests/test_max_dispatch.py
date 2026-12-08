@@ -71,6 +71,32 @@ class MaxDispatchTest(unittest.TestCase):
         self.assertEqual(response, client._wait_for_response(5, 32))
         self.assertEqual(same_sequence_wrong_opcode, client._next_frame())
 
+    def test_heartbeat_reply_does_not_send_another_ping(self):
+        client = self.make_client()
+
+        for cmd in (1, 3, None):
+            with self.subTest(cmd=cmd):
+                client._process_message({"ver": 11, "cmd": cmd, "seq": 42, "opcode": 1, "payload": None})
+                self.assertEqual([], client.websocket.sent)
+
+    def test_server_heartbeat_request_is_acknowledged_with_its_sequence(self):
+        client = self.make_client()
+
+        client._process_message({"ver": 11, "cmd": 0, "seq": 42, "opcode": 1, "payload": None})
+
+        self.assertEqual(
+            [{"ver": 11, "cmd": 1, "seq": 42, "opcode": 1, "payload": None}],
+            [json.loads(frame) for frame in client.websocket.sent],
+        )
+
+    def test_server_heartbeat_request_without_valid_sequence_is_ignored(self):
+        client = self.make_client()
+
+        for seq in (None, True, -1, 65536):
+            with self.subTest(seq=seq):
+                client._process_message({"ver": 11, "cmd": 0, "seq": seq, "opcode": 1, "payload": None})
+                self.assertEqual([], client.websocket.sent)
+
     def test_reset_drops_frames_from_previous_generation(self):
         client = self.make_client()
         client._receive_queue.append(

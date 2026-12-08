@@ -688,16 +688,25 @@ class MaxClient:
 
         match opcode:
             case 1:
+                # The heartbeat thread sends requests. Never answer a response with another request.
+                if recv.get("cmd") != 0:
+                    return
+                seq = recv.get("seq")
+                if type(seq) is not int or not 0 <= seq <= 0xFFFF:
+                    return
                 try:
                     self.websocket.send(json.dumps({
                         "ver": 11,
-                        "cmd": 0,
-                        "seq": self.seq,
+                        "cmd": 1,
+                        "seq": seq,
                         "opcode": 1,
-                        "payload": {"interactive": False}
+                        "payload": None
                     }))
-                except:
-                    pass
+                except Exception as error:
+                    self._log("WARN", "heartbeat_reply_failed", fix="[FIX]", seq=seq,
+                              error_type=type(error).__name__)
+                else:
+                    self._log("DEBUG", "heartbeat_request_acknowledged", fix="[FIX]", seq=seq)
 
             case 128:
                 try:
