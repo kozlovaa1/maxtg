@@ -1,15 +1,31 @@
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass
+from html import escape, unescape
 import json
 import os
 import re
-from typing import Any, Iterable
+import time
+from traceback import walk_tb
+from typing import Any, BinaryIO, Callable, ContextManager, Iterable
 
 import requests
+from urllib3.exceptions import MaxRetryError, NewConnectionError, ProtocolError
 
 
 TELEGRAM_HTTP_TIMEOUT = (5, 30)
+TELEGRAM_MEDIA_TIMEOUT = (5, 60)
+TELEGRAM_PHOTO_LIMIT = 10_000_000
+_CONNECT_RETRY_DELAYS = (0.5, 1.5)
+TELEGRAM_UPLOAD_LIMIT = 50_000_000
+
+
+@dataclass(frozen=True)
+class TelegramUpload:
+    filename: str
+    open_file: Callable[[], ContextManager[BinaryIO]]
+    field: str = "document"
 
 
 def telegram_post_link(chat_id, message_id):
@@ -58,40 +74,120 @@ def _known_api_error(description: object) -> str | None:
     return None
 
 
+def _log_transport(level, event, method, attempt, started, **details):
+    levels = {"DEBUG": 10, "INFO": 20, "WARN": 30, "ERROR": 40}
+    if levels[level] < levels.get(os.getenv("LOG_LEVEL", "INFO").upper(), 20):
+        return
+    bot_name = os.getenv("BOT_NAME", os.getenv("HOSTNAME", "maxtg"))
+    elapsed_ms = round((time.monotonic() - started) * 1000)
+    metadata = " ".join(f"{key}={value}" for key, value in details.items())
+    print(
+        f"[{bot_name}] [FIX:telegram-connect] level={level} component=telegram "
+        f"event={event} method={method} attempt={attempt} elapsed_ms={elapsed_ms} {metadata}",
+        flush=True,
+    )
+
+
+def _transport_failure(error):
+    if isinstance(error, requests.Timeout):
+        code = "timeout"
+    elif isinstance(error, requests.ConnectionError):
+        code = "connection_error"
+    else:
+        code = "request_error"
+
+    # requests also wraps failures after transmission in ConnectionError.
+    wrapped = error.args[0] if error.args else None
+    reason = wrapped.reason if isinstance(wrapped, MaxRetryError) else wrapped
+    unconnected = isinstance(error, requests.ConnectTimeout) or (
+        type(error) is requests.ConnectionError
+        and isinstance(wrapped, MaxRetryError)
+        and isinstance(reason, NewConnectionError)
+    )
+    return code, unconnected, reason if isinstance(reason, BaseException) else None
+
+
+def _transport_diagnostics(reason):
+    cause = reason.__cause__ if reason is not None else None
+    if isinstance(reason, ProtocolError) and cause is None:
+        # urllib3 wraps socket and HTTP errors as ProtocolError(message, error).
+        if len(reason.args) == 2 and isinstance(reason.args[1], BaseException):
+            cause = reason.args[1]
+
+    # Best-effort diagnostics only. Never infer retry safety from stack frames.
+    stage = "unknown"
+    if cause is not None:
+        for frame, _ in walk_tb(cause.__traceback__):
+            module = frame.f_globals.get("__name__")
+            name = frame.f_code.co_name
+            if module == "urllib3.connectionpool" and name == "_validate_conn":
+                stage = "connect"
+            elif module == "urllib3.connection" and name in ("request", "getresponse"):
+                stage = "send" if name == "request" else "read"
+            elif module == "ssl" and name == "do_handshake":
+                stage = "tls"
+    return cause, stage
+
+
 def _telegram_request(
     bot_token: str,
     method: str,
     data: dict,
     timeout=TELEGRAM_HTTP_TIMEOUT,
+    *,
+    files=None,
 ) -> _TelegramResponse:
     api_url = f"https://api.telegram.org/bot{bot_token}/{method}"
+    # Edits and deletes have their own bounded retry policy in message_sync.
+    delays = _CONNECT_RETRY_DELAYS if method.startswith("send") else ()
+    options = {"files": files} if files is not None else {}
     try:
-        response = requests.post(api_url, data=data, timeout=timeout)
-    except requests.Timeout:
-        return _TelegramResponse(
-            method=method,
-            ok=False,
-            error_kind="transport",
-            error_code="timeout",
-            ambiguous=True,
-        )
-    except requests.ConnectionError:
-        return _TelegramResponse(
-            method=method,
-            ok=False,
-            error_kind="transport",
-            error_code="connection_error",
-            ambiguous=True,
-        )
-    except requests.RequestException:
-        return _TelegramResponse(
-            method=method,
-            ok=False,
-            error_kind="transport",
-            error_code="request_error",
-            ambiguous=True,
-        )
+        positions = [(stream, stream.tell()) for _, stream in (files or {}).values()]
+    except (AttributeError, OSError, ValueError):
+        positions = []
+        delays = ()
 
+    for attempt in range(1, len(delays) + 2):
+        started = time.monotonic()
+        try:
+            # A failed connection after a redirect says nothing about the first POST.
+            response = requests.post(
+                api_url, data=data, timeout=timeout, allow_redirects=False, **options,
+            )
+        except requests.RequestException as error:
+            code, unconnected, reason = _transport_failure(error)
+            retry = unconnected and attempt <= len(delays)
+            if retry:
+                # requests consumes multipart streams before opening the connection.
+                try:
+                    for stream, position in positions:
+                        stream.seek(position)
+                except (AttributeError, OSError, ValueError):
+                    retry = False
+            cause, stage = _transport_diagnostics(reason)
+            _log_transport(
+                "WARN", "transport_failed", method, attempt, started,
+                error_code=code, error_class=type(error).__name__,
+                reason=type(reason).__name__ if reason is not None else "unknown",
+                cause=type(cause).__name__ if cause is not None else "unknown",
+                errno=cause.errno if isinstance(cause, OSError) else None, stage=stage,
+                retry=retry, unconnected=unconnected,
+            )
+            if retry:
+                time.sleep(delays[attempt - 1])
+                continue
+            return _TelegramResponse(
+                method=method, ok=False, error_kind="transport",
+                error_code=code, ambiguous=not unconnected,
+            )
+        _log_transport(
+            "INFO" if attempt > 1 or files else "DEBUG", "http_response", method, attempt, started,
+            status=response.status_code, file_count=len(files or {}),
+        )
+        return _parse_telegram_response(method, response)
+
+
+def _parse_telegram_response(method, response) -> _TelegramResponse:
     try:
         payload = response.json()
     except (TypeError, ValueError):
@@ -212,16 +308,23 @@ def handle_attach(attach: dict) -> str:
     return str(attach.get("_type") or "UNKNOWN")
 
 
-def _caption_with_unhandled(caption: str, attachments: Iterable[dict]) -> tuple[str, list[dict]]:
+def _unhandled_notice(names):
+    return "Необработанные файлы: " + ", ".join(escape(name) for name in names)
+
+
+def _caption_with_unhandled(caption: str, attachments: Iterable[dict | TelegramUpload]):
     photos = []
     unhandled = []
     for attach in attachments:
-        if attach.get("_type") == "PHOTO" and attach.get("baseUrl"):
+        if isinstance(attach, TelegramUpload):
+            if attach.field == "photo":
+                photos.append(attach)
+        elif attach.get("_type") == "PHOTO" and attach.get("baseUrl"):
             photos.append(attach)
         else:
             unhandled.append(attach)
     if unhandled:
-        suffix = "Необработанные файлы: " + ", ".join(handle_attach(item) for item in unhandled)
+        suffix = _unhandled_notice(handle_attach(item) for item in unhandled)
         caption = f"{caption}\n\n{suffix}" if caption else suffix
     return caption, photos
 
@@ -233,61 +336,146 @@ def fits_telegram_message(html: str, attachments: Iterable[dict]) -> bool:
     return len(content.encode("utf-16-le", errors="surrogatepass")) // 2 <= limit
 
 
-def _send_photo_chunk(bot_token: str, chat_id, caption: str, photos: list[dict]):
-    if len(photos) == 1:
-        payload = {"chat_id": chat_id, "photo": photos[0]["baseUrl"]}
-        if caption:
-            payload.update({"caption": caption, "parse_mode": "HTML"})
-        response = _telegram_request(bot_token, "sendPhoto", payload)
-        return _message_receipt(response, 1)
+def _send_photo_chunk(bot_token, chat_id, caption, photos, failed):
+    with ExitStack() as stack:
+        media = []
+        files = {}
+        for photo in photos:
+            if isinstance(photo, TelegramUpload):
+                try:
+                    stream = stack.enter_context(photo.open_file())
+                except OSError:
+                    failed.append(photo.filename)
+                    continue
+                key = f"photo{len(media)}"
+                files[key] = (photo.filename, stream)
+                source = f"attach://{key}"
+            else:
+                source = photo["baseUrl"]
+            media.append({"type": "photo", "media": source})
+        if not media:
+            return None
 
-    media = []
-    for index, attach in enumerate(photos):
-        item = {"type": "photo", "media": attach["baseUrl"]}
-        if index == 0 and caption:
-            item.update({"caption": caption, "parse_mode": "HTML"})
-        media.append(item)
-    response = _telegram_request(
-        bot_token,
-        "sendMediaGroup",
-        {"chat_id": chat_id, "media": json.dumps(media)},
-    )
-    return _message_receipt(response, len(photos))
+        payload = {"chat_id": chat_id}
+        if len(media) == 1:
+            method = "sendPhoto"
+            if files:
+                files = {"photo": files["photo0"]}
+            else:
+                payload["photo"] = media[0]["media"]
+            if caption:
+                payload.update({"caption": caption, "parse_mode": "HTML"})
+        else:
+            method = "sendMediaGroup"
+            if caption:
+                media[0].update({"caption": caption, "parse_mode": "HTML"})
+            payload["media"] = json.dumps(media)
+        response = _telegram_request(
+            bot_token, method, payload, timeout=TELEGRAM_MEDIA_TIMEOUT, files=files or None,
+        )
+        return _message_receipt(response, len(media))
+
+
+def _send_text(bot_token, chat_id, text):
+    return _message_receipt(_telegram_request(
+        bot_token, "sendMessage", {"chat_id": chat_id, "text": text, "parse_mode": "HTML"},
+    ), 1)
+
+
+def _upload_field(upload, file):
+    if upload.field != "audio":
+        return upload.field
+    header = file.read(16)
+    file.seek(0)
+    if (header.startswith(b"ID3") or header[4:8] == b"ftyp"
+            or len(header) >= 2 and header[0] == 255 and header[1] & 224 == 224):
+        return "audio"
+    return "document"
+
+
+def _send_upload(bot_token, chat_id, caption, upload):
+    payload = {"chat_id": chat_id}
+    if caption:
+        payload.update({"caption": caption, "parse_mode": "HTML"})
+    try:
+        with upload.open_file() as file:
+            field = _upload_field(upload, file)
+            response = _telegram_request(
+                bot_token, "send" + field.capitalize(), payload,
+                timeout=TELEGRAM_MEDIA_TIMEOUT,
+                files={field: (upload.filename, file)},
+            )
+    except OSError:
+        return None
+    return _message_receipt(response, 1)
+
+
+def _visible_text(html):
+    return unescape(re.sub(r"<[^>]*>", "", html))
+
+
+def _long_caption_text(caption):
+    plain = _visible_text(caption).encode("utf-16-le", errors="surrogatepass")
+    if len(plain) <= 8192:
+        return caption
+    return escape(plain[:8190].decode("utf-16-le", errors="ignore") + "…")
+
+
+def _iter_send_with_uploads(bot_token, chat_id, caption, photos, uploads):
+    if caption and len(_visible_text(caption).encode("utf-16-le", errors="surrogatepass")) > 2048:
+        # A long caption uses its own editable message.
+        receipt = _send_text(bot_token, chat_id, _long_caption_text(caption))
+        yield receipt
+        if not receipt.ok:
+            return
+        caption = ""
+    failed = []
+    for offset in range(0, len(photos), 10):
+        receipt = _send_photo_chunk(bot_token, chat_id, caption, photos[offset : offset + 10], failed)
+        if receipt is None:
+            continue
+        yield receipt
+        if not receipt.ok:
+            return
+        caption = ""
+
+    for upload in uploads:
+        receipt = _send_upload(bot_token, chat_id, caption, upload)
+        if receipt is None:
+            failed.append(upload.filename)
+            continue
+        yield receipt
+        if not receipt.ok:
+            return
+        caption = ""
+    for offset in range(0, len(failed), 10):
+        notice = _unhandled_notice(name[:160] for name in failed[offset : offset + 10])
+        yield _send_text(bot_token, chat_id, f"{caption}\n\n{notice}" if caption else notice)
+        caption = ""
 
 
 def iter_send_to_telegram(
     TG_BOT_TOKEN: str = "",
     TG_CHAT_ID: int | str = 0,
     caption: str = "",
-    attachments: list[dict] | None = None,
+    attachments: list[dict | TelegramUpload] | None = None,
 ):
-    caption, photos = _caption_with_unhandled(caption, attachments or [])
-    if not photos:
-        if not caption:
-            return
-        response = _telegram_request(
-            TG_BOT_TOKEN,
-            "sendMessage",
-            {"chat_id": TG_CHAT_ID, "text": caption, "parse_mode": "HTML"},
-        )
-        yield _message_receipt(response, 1)
-        return
-
-    for offset in range(0, len(photos), 10):
-        chunk = photos[offset : offset + 10]
-        yield _send_photo_chunk(
-            TG_BOT_TOKEN,
-            TG_CHAT_ID,
-            caption if offset == 0 else "",
-            chunk,
-        )
+    attachments = attachments or []
+    caption, photos = _caption_with_unhandled(caption, attachments)
+    uploads = [
+        item for item in attachments if isinstance(item, TelegramUpload) and item.field != "photo"
+    ]
+    if uploads or photos:
+        yield from _iter_send_with_uploads(TG_BOT_TOKEN, TG_CHAT_ID, caption, photos, uploads)
+    elif caption:
+        yield _send_text(TG_BOT_TOKEN, TG_CHAT_ID, caption)
 
 
 def send_to_telegram(
     TG_BOT_TOKEN: str = "",
     TG_CHAT_ID: int | str = 0,
     caption: str = "",
-    attachments: list[dict] | None = None,
+    attachments: list[dict | TelegramUpload] | None = None,
 ) -> tuple[TelegramReceipt, ...]:
     return tuple(iter_send_to_telegram(TG_BOT_TOKEN, TG_CHAT_ID, caption, attachments))
 

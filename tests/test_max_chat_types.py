@@ -10,6 +10,7 @@ websockets_sync_client_module = types.ModuleType("websockets.sync.client")
 websockets_exceptions_module = types.ModuleType("websockets.exceptions")
 websockets_sync_client_module.connect = None
 websockets_exceptions_module.ConnectionClosedError = ConnectionError
+websockets_exceptions_module.ConnectionClosedOK = type("ConnectionClosedOK", (Exception,), {})
 sys.modules.setdefault("websockets", websockets_module)
 sys.modules.setdefault("websockets.sync", websockets_sync_module)
 sys.modules.setdefault("websockets.sync.client", websockets_sync_client_module)

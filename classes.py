@@ -27,6 +27,23 @@ CHAT_TYPE_UNKNOWN = "UNKNOWN"
 CHAT_TYPES = frozenset(("DIALOG", "CHAT", "CHANNEL"))
 
 
+def downloadable_attachment_reference(attachment):
+    kind = attachment.get("_type")
+    if kind == "FILE":
+        id_field = "fileId"
+    elif kind == "VIDEO":
+        id_field = "videoId"
+    elif kind in ("AUDIO", "VOICE") or (kind == "UNSUPPORTED" and "wave" in attachment):
+        kind, id_field = "VOICE", "audioId"
+    else:
+        return None
+
+    media_id = attachment.get(id_field)
+    if type(media_id) is int and media_id > 0:
+        return kind, id_field, media_id
+    return None
+
+
 def normalize_chat_type(value) -> str:
     if not isinstance(value, str):
         return CHAT_TYPE_UNKNOWN

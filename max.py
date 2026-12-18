@@ -1,9 +1,15 @@
 from websockets.sync.client import connect
-from websockets.exceptions import ConnectionClosedError
+from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import json
 import os
+import re
+from tempfile import TemporaryFile
 import threading
+from urllib.parse import urljoin, urlsplit
+import requests
 import websockets
 import time
 from uuid import uuid4
@@ -14,6 +20,104 @@ from errors import *
 
 class _ConnectionGenerationChangedError(ConnectionError):
     pass
+
+
+_ATTACHMENT_HOSTS = frozenset({"fd.oneme.ru", "a.oneme.ru"})
+_ATTACHMENT_OPCODES = {"FILE": 88, "VIDEO": 83, "VOICE": 301}
+_ATTACHMENT_TIMEOUT = 30
+_MEDIA_HTTP_HEADERS = {
+    "Accept-Encoding": "identity",
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Referer": "https://web.max.ru/",
+    "Origin": "https://web.max.ru",
+}
+
+
+class _AttachmentDownloadError(OSError):
+    pass
+
+
+def _is_max_attachment_url(url, *, photo=False):
+    try:
+        target = urlsplit(url)
+        if photo:
+            trusted = target.hostname == "i.oneme.ru"
+        else:
+            trusted = (target.hostname in _ATTACHMENT_HOSTS
+                       or re.fullmatch(r"maxvd[0-9]+\.okcdn\.ru", target.hostname or ""))
+        return (
+            target.scheme == "https"
+            and trusted
+            and target.port in (None, 443)
+            and target.username is None
+            and target.password is None
+        )
+    except ValueError:
+        return False
+
+
+def _copy_max_attachment(session, url, output, max_bytes, *, photo=False):
+    deadline = time.monotonic() + _ATTACHMENT_TIMEOUT
+    for _ in range(4):
+        if not _is_max_attachment_url(url, photo=photo):
+            raise _AttachmentDownloadError("attachment_host")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise _AttachmentDownloadError("attachment_timeout")
+        with session.get(url, stream=True, allow_redirects=False,
+                         timeout=(min(remaining, 5), min(remaining, 5))) as response:
+            if response.is_redirect:
+                url = urljoin(url, response.headers["Location"])
+                continue
+            response.raise_for_status()
+            if response.status_code != 200:
+                raise _AttachmentDownloadError("attachment_http_status")
+            length = response.headers.get("Content-Length", "")
+            if length.isdecimal() and int(length) > max_bytes:
+                raise _AttachmentDownloadError("attachment_too_large")
+            size = 0
+            while time.monotonic() < deadline:
+                chunk = response.raw.read1(65536, decode_content=True)
+                if not chunk:
+                    if not size:
+                        raise _AttachmentDownloadError("attachment_empty")
+                    return
+                size += len(chunk)
+                if size > max_bytes:
+                    raise _AttachmentDownloadError("attachment_too_large")
+                output.write(chunk)
+            raise _AttachmentDownloadError("attachment_timeout")
+    raise _AttachmentDownloadError("attachment_redirect_limit")
+
+
+def _attachment_url(kind, payload):
+    if kind == "VIDEO":
+        mp4 = {}
+        for key, url in payload.items():
+            match = re.fullmatch(r"MP4_([0-9]{1,4})", key) if isinstance(key, str) else None
+            if match and isinstance(url, str) and _is_max_attachment_url(url):
+                mp4[int(match[1])] = url
+        if mp4:
+            return mp4[min(mp4)]
+    url = payload.get("opus" if kind == "VOICE" else "url")
+    return url if isinstance(url, str) and _is_max_attachment_url(url) else None
+
+
+def _check_download_format(output, kind):
+    sample = output.read(128)
+    if kind == "PHOTO" and not (
+        sample.startswith((b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n", b"GIF87a", b"GIF89a"))
+        or (sample.startswith(b"RIFF") and sample[8:12] == b"WEBP")
+    ):
+        raise _AttachmentDownloadError("unexpected_photo_format")
+    if kind == "VOICE" and (not sample.startswith(b"OggS") or b"OpusHead" not in sample):
+        raise _AttachmentDownloadError("unexpected_voice_format")
+    if kind == "VIDEO" and sample[4:8] != b"ftyp":
+        raise _AttachmentDownloadError("unexpected_video_format")
+    output.seek(0)
 
 
 # region class MaxClient
@@ -237,6 +341,76 @@ class MaxClient:
             )
             return frame
         return self._read_websocket_frame(timeout=timeout)
+
+    def resolve_attachment_url(self, chat_id, message_id, reference):
+        kind, id_field, media_id = reference
+        # Lifecycle keys are normalized to strings. MAX expects numeric IDs
+        # to be MessagePack integers in attachment lookup requests.
+        if isinstance(message_id, str) and re.fullmatch(r"-?[0-9]{1,19}", message_id):
+            message_id = int(message_id)
+        opcode = _ATTACHMENT_OPCODES[kind]
+        seq = self.seq
+        self._log("DEBUG", "attachment_lookup_started", attachment_type=kind)
+        try:
+            self.websocket.send(json.dumps({
+                "ver": 11, "cmd": 0, "seq": seq, "opcode": opcode,
+                "payload": {"chatId": chat_id, "messageId": message_id, id_field: media_id},
+            }))
+            frame = self._wait_for_response(seq, opcode, timeout=5)
+        except (ConnectionClosedError, ConnectionClosedOK, OSError) as error:
+            self._log("WARN", "attachment_lookup_failed", attachment_type=kind,
+                      error_code=type(error).__name__)
+            return None
+        payload = frame.get("payload")
+        if not isinstance(payload, dict) or payload.get("error") or payload.get("unsafe") is True:
+            self._log("WARN", "attachment_lookup_failed", attachment_type=kind,
+                      error_code="rejected")
+            return None
+        url = _attachment_url(kind, payload)
+        if not url:
+            self._log("WARN", "attachment_lookup_failed", attachment_type=kind,
+                      error_code="invalid_url")
+            return None
+        self._log("DEBUG", "attachment_lookup_completed", attachment_type=kind)
+        return url
+
+    @contextmanager
+    def open_attachment(self, url, max_bytes, attachment_type):
+        self._log("DEBUG", "attachment_download_started", attachment_type=attachment_type)
+        with TemporaryFile() as output:
+            try:
+                with requests.Session() as session:
+                    session.trust_env = False
+                    session.headers.update(_MEDIA_HTTP_HEADERS)
+                    _copy_max_attachment(session, url, output, max_bytes, photo=attachment_type == "PHOTO")
+                output.seek(0)
+                _check_download_format(output, attachment_type)
+            except Exception as error:
+                error_code = str(error) if isinstance(error, _AttachmentDownloadError) else type(error).__name__
+                self._log("WARN", "attachment_download_failed", attachment_type=attachment_type,
+                          error_code=error_code)
+                raise OSError("attachment_download_failed") from None
+            self._log("DEBUG", "attachment_download_completed", attachment_type=attachment_type)
+            yield output
+
+    def transfer_while_receiving(self, transfer):
+        # Only the listener reads MAX frames. Queue them until the current
+        # message finishes so any edits or removes follow its create.
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="MaxMedia") as executor:
+            future = executor.submit(transfer)
+            generation = self._connection_generation
+            while not future.done() and len(self._receive_queue) < self._MAX_BUFFERED_FRAMES:
+                try:
+                    frame = self._read_websocket_frame(timeout=0.1)
+                except TimeoutError:
+                    continue
+                except (ConnectionClosedError, ConnectionClosedOK, OSError, ValueError):
+                    break
+                if frame.get("opcode") == 1:
+                    self._process_message(frame)
+                else:
+                    self._buffer_frame(frame, generation)
+            return future.result()
 
     def _log_message_event_probe(self, frame, event):
         if not self._monitor_debug and self._log_level != "DEBUG":
@@ -662,7 +836,9 @@ class MaxClient:
                     except ConnectionClosedError:
                         break
                         
-            except ConnectionClosedError as e:
+            except (ConnectionClosedError, ConnectionClosedOK) as e:
+                if isinstance(e, ConnectionClosedOK):
+                    self._log("INFO", "websocket_closed_normally", action="reconnect")
                 self._reset_connection_state()
                 time.sleep(3)
                 try:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import partial
 import hashlib
 from html import escape
 import json
@@ -10,8 +11,12 @@ import time
 from typing import Callable
 from urllib.parse import urlsplit, urlunsplit
 
+from classes import downloadable_attachment_reference
 from telegram import (
+    TELEGRAM_PHOTO_LIMIT,
+    TELEGRAM_UPLOAD_LIMIT,
     TelegramReceipt,
+    TelegramUpload,
     delete_telegram_messages,
     edit_telegram_caption,
     edit_telegram_text,
@@ -28,6 +33,8 @@ class RenderedMessage:
     content_fingerprint: str
     media_fingerprint: str
     has_source_content: bool
+    legacy_media_fingerprint: str | None = None
+    forwarded_source: tuple[int, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -123,13 +130,22 @@ def _photo_identity(attachment: dict) -> dict:
     return attachment
 
 
-def _media_identity(attachments: list[dict]) -> list[dict]:
-    return [
-        _photo_identity(attachment)
-        if attachment.get("_type") == "PHOTO"
-        else attachment
-        for attachment in attachments
-    ]
+def _media_fingerprint(attachments, *, legacy=False):
+    identities = []
+    for attachment in attachments:
+        kind = attachment.get("_type")
+        reference = downloadable_attachment_reference(attachment) if not legacy else None
+        if kind == "PHOTO":
+            identity = _photo_identity(attachment)
+        elif reference:
+            resolved_kind, id_field, media_id = reference
+            identity = {"_type": resolved_kind, id_field: media_id}
+        else:
+            identity = attachment
+        identities.append(identity)
+    return _fingerprint(json.dumps(
+        identities, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str,
+    ))
 
 
 def render_max_message(client, message, chat_type="UNKNOWN") -> RenderedMessage:
@@ -137,12 +153,18 @@ def render_max_message(client, message, chat_type="UNKNOWN") -> RenderedMessage:
     message_attachments = list(message.attaches or [])
     name = _contact_name(message.user)
     forwarded_header = ""
+    forwarded_source = None
     link = message.kwargs.get("link") if isinstance(message.kwargs, dict) else None
     if isinstance(link, dict) and link.get("type") == "FORWARD":
         forwarded_message = link.get("message")
         forwarded_message = forwarded_message if isinstance(forwarded_message, dict) else {}
         message_text = forwarded_message.get("text", message_text) or ""
         message_attachments = forwarded_message.get("attaches", message_attachments) or []
+        source_chat_id = link.get("chatId", forwarded_message.get("chatId"))
+        source_message_id = forwarded_message.get("id")
+        if ("attaches" in forwarded_message and type(source_chat_id) is int
+                and type(source_message_id) in (str, int)):
+            forwarded_source = (source_chat_id, str(source_message_id))
         forwarded_name = "MAX канал"
         forwarded_sender = forwarded_message.get("sender")
         if forwarded_sender:
@@ -167,19 +189,14 @@ def render_max_message(client, message, chat_type="UNKNOWN") -> RenderedMessage:
             with_title = f"<b>{name} · {escape(title)}{forwarded_header}</b>{body}"
             if fits_telegram_message(with_title, message_attachments):
                 rendered_html = with_title
-    canonical_media = json.dumps(
-        _media_identity(message_attachments),
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-        default=str,
-    )
     return RenderedMessage(
         html=rendered_html,
         attachments=tuple(message_attachments),
         content_fingerprint=_fingerprint(rendered_html),
-        media_fingerprint=_fingerprint(canonical_media),
+        media_fingerprint=_media_fingerprint(message_attachments),
         has_source_content=has_source_content,
+        legacy_media_fingerprint=_media_fingerprint(message_attachments, legacy=True),
+        forwarded_source=forwarded_source,
     )
 
 
@@ -465,13 +482,66 @@ class MessageSynchronizer:
                 tg_route=tg_route,
             )
 
+        attachments = self._prepare_uploads(client, event, rendered)
+        deliver = partial(self._deliver_create, event, rendered.html, attachments, reservation, tg_route)
+        if any(isinstance(item, TelegramUpload) for item in attachments):
+            return client.transfer_while_receiving(deliver)
+        return deliver()
+
+    def _prepare_uploads(self, client, event, rendered):
+        resolve = getattr(client, "resolve_attachment_url", None)
+        open_file = getattr(client, "open_attachment", None)
+        received = (event.chat_id, event.message_id)
+        prepared = []
+        for attachment in rendered.attachments:
+            if attachment.get("_type") == "PHOTO" and attachment.get("baseUrl") and open_file:
+                prepared.append(TelegramUpload(
+                    filename="photo.jpg",
+                    open_file=partial(open_file, attachment["baseUrl"], TELEGRAM_PHOTO_LIMIT, "PHOTO"),
+                    field="photo",
+                ))
+                continue
+            reference = downloadable_attachment_reference(attachment)
+            if reference is None or resolve is None:
+                prepared.append(attachment)
+                continue
+            kind = reference[0]
+            size = attachment.get("size")
+            if type(size) is int and size > TELEGRAM_UPLOAD_LIMIT:
+                self._log("WARN", "attachment_download_skipped", attachment_type=kind,
+                          error_code="attachment_too_large")
+                prepared.append(attachment)
+                continue
+            # MAX grants file access through the received copy, even when the original chat is private.
+            source = received if kind == "FILE" else rendered.forwarded_source or received
+            url = resolve(*source, reference)
+            if not url:
+                prepared.append(attachment)
+                continue
+            filename = str(attachment.get("name") or "").replace("\\", "/").rsplit("/", 1)[-1]
+            filename = "".join(char for char in filename if char.isprintable()).strip()
+            field, default_name = {
+                "FILE": ("document", "attachment.bin"),
+                "VIDEO": ("video", "video.mp4"),
+                "VOICE": ("voice", "voice.ogg"),
+            }[kind]
+            if kind == "FILE" and filename.lower().endswith((".mp3", ".m4a")):
+                field = "audio"
+            prepared.append(TelegramUpload(
+                filename=filename or default_name,
+                open_file=partial(client.open_attachment, url, TELEGRAM_UPLOAD_LIMIT, kind),
+                field=field,
+            ))
+        return prepared
+
+    def _deliver_create(self, event, html, attachments, reservation, tg_route):
         confirmed_parts = 0
         receipt_count = 0
         for receipt in self.send_iter(
             self.bot_token,
             reservation.record.tg_chat_id,
-            rendered.html,
-            list(rendered.attachments),
+            html,
+            attachments,
         ):
             receipt_count += 1
             if receipt.message_ids:
@@ -589,7 +659,10 @@ class MessageSynchronizer:
             self.hydrate_message(client, event),
             render_chat_type,
         )
-        media_identity_matches = rendered.media_fingerprint == mapping.media_fingerprint
+        media_identity_matches = mapping.media_fingerprint == rendered.media_fingerprint or (
+            rendered.legacy_media_fingerprint is not None
+            and mapping.media_fingerprint == rendered.legacy_media_fingerprint
+        )
         if mapping.editable_kind == "caption":
             self._log_fix(
                 "INFO",

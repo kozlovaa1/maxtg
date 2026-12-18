@@ -1,8 +1,12 @@
+from contextlib import contextmanager
+from http.client import RemoteDisconnected
+import io
 import json
 import unittest
 from unittest import mock
 
 import requests
+from urllib3.exceptions import MaxRetryError, NewConnectionError, ProtocolError
 
 import telegram
 
@@ -41,7 +45,7 @@ class TelegramAdapterTest(unittest.TestCase):
         self.assertIsNone(chat_type)
         self.assertEqual("invalid_chat_result", error.error_code)
 
-    def successful_post(self, url, data, timeout):
+    def successful_post(self, url, data, timeout, **kwargs):
         method = url.rsplit("/", 1)[-1]
         if method == "sendMediaGroup":
             media = json.loads(data["media"])
@@ -49,6 +53,217 @@ class TelegramAdapterTest(unittest.TestCase):
         if method in ("deleteMessage", "deleteMessages"):
             return FakeResponse({"ok": True, "result": True})
         return FakeResponse({"ok": True, "result": message(1)})
+
+    @mock.patch("telegram.requests.post")
+    def test_uploads_file_and_photo_with_one_editable_caption(self, post):
+        stub_file = io.BytesIO(b"test document")
+        observed = []
+
+        def verify_post(url, data, timeout, files=None, **kwargs):
+            self.assertEqual((5, 60), timeout)
+            method = url.rsplit("/", 1)[-1]
+            observed.append((method, data.get("caption")))
+            if files:
+                filename, stream = files["document"]
+                self.assertEqual("документ.pdf", filename)
+                self.assertEqual(b"test document", stream.read())
+            return self.successful_post(url, data, timeout)
+
+        post.side_effect = verify_post
+        attachments = [
+            {"_type": "PHOTO", "baseUrl": "https://media.invalid/photo"},
+            telegram.TelegramUpload("документ.pdf", lambda: stub_file),
+        ]
+        receipts = telegram.send_to_telegram("token", "chat", "caption", attachments)
+
+        self.assertEqual([("sendPhoto", "caption"), ("sendDocument", None)], observed)
+        self.assertTrue(all(receipt.ok for receipt in receipts))
+        self.assertTrue(stub_file.closed)
+
+    @mock.patch("telegram.requests.post")
+    def test_upload_uses_text_for_a_long_caption(self, post):
+        post.return_value = FakeResponse({"ok": True, "result": message(1)})
+        upload = telegram.TelegramUpload("file.zip", lambda: io.BytesIO(b"test"))
+        caption = "a" * 1500
+
+        receipts = telegram.send_to_telegram("token", "chat", caption, [upload])
+
+        self.assertEqual(["sendMessage", "sendDocument"], [item.method for item in receipts])
+        self.assertEqual(caption, post.call_args_list[0].kwargs["data"]["text"])
+        self.assertNotIn("caption", post.call_args_list[1].kwargs["data"])
+
+    @mock.patch("telegram.requests.post")
+    def test_download_failure_keeps_other_files_and_escapes_notice(self, post):
+        post.return_value = FakeResponse({"ok": True, "result": message(1)})
+
+        @contextmanager
+        def failed_download():
+            raise OSError("private URL")
+            yield
+
+        uploads = [
+            telegram.TelegramUpload("bad <file> & name", failed_download),
+            telegram.TelegramUpload("file.zip", lambda: io.BytesIO(b"test")),
+        ]
+        receipts = telegram.send_to_telegram("token", "chat", "caption", uploads)
+
+        self.assertEqual(["sendDocument", "sendMessage"], [item.method for item in receipts])
+        self.assertEqual("caption", post.call_args_list[0].kwargs["data"]["caption"])
+        self.assertEqual(
+            "Необработанные файлы: bad &lt;file&gt; &amp; name",
+            post.call_args_list[1].kwargs["data"]["text"],
+        )
+
+    @mock.patch("telegram.requests.post")
+    def test_ambiguous_upload_does_not_send_other_files(self, post):
+        post.side_effect = requests.Timeout("private exception")
+        uploads = [telegram.TelegramUpload(name, lambda: io.BytesIO(b"test"))
+                   for name in ("first.pdf", "second.pdf")]
+
+        receipts = telegram.send_to_telegram("token", "chat", "caption", uploads)
+
+        self.assertEqual(1, post.call_count)
+        self.assertEqual("sendDocument", receipts[0].method)
+        self.assertEqual("timeout", receipts[0].error_code)
+        self.assertTrue(receipts[0].ambiguous)
+
+    @mock.patch("telegram.requests.post")
+    @mock.patch("time.sleep")
+    def test_retry_only_unconnected_chunk(self, sleep, post):
+        first = [message(i) for i in range(1, 11)]
+        reason = NewConnectionError(None, "private details")
+        post.side_effect = [
+            FakeResponse({"ok": True, "result": first}),
+            requests.ConnectionError(MaxRetryError(None, "private url", reason)),
+            requests.ConnectTimeout("private details"),
+            FakeResponse({"ok": True, "result": message(11)}),
+        ]
+        photos = [{"_type": "PHOTO", "baseUrl": f"photo-{i}"} for i in range(11)]
+        with mock.patch("builtins.print") as output:
+            receipts = telegram.send_to_telegram("secret-token", "chat", "body", photos)
+
+        self.assertEqual([tuple(range(1, 11)), (11,)], [r.message_ids for r in receipts])
+        self.assertEqual(["sendMediaGroup", "sendPhoto", "sendPhoto", "sendPhoto"],
+                         [call.args[0].rsplit("/", 1)[-1] for call in post.call_args_list])
+        self.assertTrue(all(call.kwargs["allow_redirects"] is False for call in post.call_args_list))
+        self.assertEqual(2, sleep.call_count)
+        logs = str(output.call_args_list)
+        self.assertIn("NewConnectionError", logs)
+        self.assertIn("ConnectTimeout", logs)
+        self.assertIn("attempt=3", logs)
+        self.assertNotIn("private", logs)
+        self.assertNotIn("secret-token", logs)
+
+    @mock.patch("telegram.requests.post")
+    @mock.patch("time.sleep")
+    def test_connection_attempts_are_bounded_and_do_not_multiply_edit_retries(self, sleep, post):
+        post.side_effect = requests.ConnectTimeout()
+        receipt = telegram.send_to_telegram("token", "chat", "body")[0]
+        self.assertFalse(receipt.ok)
+        self.assertFalse(receipt.ambiguous)
+        self.assertEqual(3, post.call_count)
+        self.assertEqual(2, sleep.call_count)
+        post.reset_mock()
+        telegram.edit_telegram_text("token", "chat", 51, "edit")
+        self.assertEqual(1, post.call_count)
+
+    @mock.patch("telegram.requests.post")
+    @mock.patch("time.sleep")
+    def test_ambiguous_failure_stops_retries_and_logs_only_metadata(self, sleep, post):
+        for error in (requests.ReadTimeout("private details"), requests.Timeout(),
+                      requests.ConnectionError(ProtocolError("private details")),
+                      requests.ConnectionError(), requests.exceptions.SSLError()):
+            with self.subTest(error=type(error).__name__), mock.patch("builtins.print") as output:
+                post.reset_mock()
+                post.side_effect = [requests.ConnectTimeout(), error]
+                receipt = telegram.send_to_telegram("secret-token", "chat", "private body")[0]
+                self.assertEqual(2, post.call_count)
+                self.assertTrue(receipt.ambiguous)
+                logs = str(output.call_args_list)
+                self.assertIn(type(error).__name__, logs)
+                self.assertIn("elapsed_ms=", logs)
+                self.assertIn("method=sendMessage", logs)
+                for private in ("secret-token", "private", "api.telegram.org"):
+                    self.assertNotIn(private, logs)
+
+    @mock.patch("telegram.requests.post")
+    @mock.patch("time.sleep")
+    def test_connect_retry_rewinds_upload(self, sleep, post):
+        observed = []
+
+        def send(url, *, files, **kwargs):
+            observed.append(files["document"][1].read())
+            if len(observed) == 1:
+                raise requests.ConnectTimeout()
+            return FakeResponse({"ok": True, "result": message(1)})
+
+        post.side_effect = send
+        upload = telegram.TelegramUpload("file.zip", lambda: io.BytesIO(b"document"))
+        receipt = telegram.send_to_telegram("token", "chat", "caption", [upload])[0]
+        self.assertTrue(receipt.ok)
+        self.assertEqual([b"document", b"document"], observed)
+
+    @mock.patch("telegram.requests.post")
+    def test_upload_without_rewind_does_not_send_empty_file(self, post):
+        stream = io.BytesIO(b"document")
+        stream.seek = mock.Mock(side_effect=io.UnsupportedOperation("private name"))
+        upload = telegram.TelegramUpload("file.zip", lambda: stream)
+        post.side_effect = requests.ConnectTimeout()
+        receipt = telegram.send_to_telegram("token", "chat", "caption", [upload])[0]
+        self.assertFalse(receipt.ok)
+        self.assertEqual(1, post.call_count)
+
+    @mock.patch("requests.sessions.get_environ_proxies", return_value={})
+    @mock.patch("urllib3.connection.HTTPSConnection.connect")
+    def test_protocol_reset_during_connect_logs_cause_without_replay(self, connect, proxies):
+        connect.side_effect = ConnectionResetError(104, "private details")
+        with mock.patch("builtins.print") as output:
+            receipt = telegram.send_to_telegram("secret-token", "chat", "private body")[0]
+        self.assertEqual(1, connect.call_count)
+        self.assertTrue(receipt.ambiguous)
+        logs = str(output.call_args_list)
+        self.assertIn("reason=ProtocolError", logs)
+        self.assertIn("cause=ConnectionResetError", logs)
+        self.assertIn("errno=104", logs)
+        self.assertIn("stage=connect", logs)
+        self.assertNotIn("secret-token", logs)
+        self.assertNotIn("private", logs)
+
+    @mock.patch("requests.sessions.get_environ_proxies", return_value={})
+    @mock.patch("urllib3.connection.HTTPSConnection.connect", autospec=True)
+    @mock.patch("http.client.HTTPResponse.begin")
+    def test_remote_close_while_reading_is_logged_without_replay(self, begin, connect, proxies):
+        def fake_connect(conn):
+            conn.sock = mock.Mock()
+            conn.is_verified = True
+
+        connect.side_effect = fake_connect
+        begin.side_effect = RemoteDisconnected("private details")
+        with mock.patch("builtins.print") as output:
+            receipt = telegram.send_to_telegram("secret-token", "chat", "private body")[0]
+        self.assertTrue(receipt.ambiguous)
+        self.assertEqual(1, begin.call_count)
+        logs = str(output.call_args_list)
+        self.assertIn("cause=RemoteDisconnected", logs)
+        self.assertIn("stage=read", logs)
+        self.assertNotIn("secret-token", logs)
+        self.assertNotIn("private", logs)
+
+    @mock.patch("requests.sessions.get_environ_proxies", return_value={})
+    @mock.patch("urllib3.util.connection.create_connection")
+    @mock.patch("time.sleep")
+    def test_socket_refusal_is_classified_through_requests(self, sleep, connect, proxies):
+        connect.side_effect = ConnectionRefusedError(111, "private details")
+        with mock.patch("builtins.print") as output:
+            receipt = telegram.send_to_telegram("secret-token", "chat", "private body")[0]
+        self.assertEqual(3, connect.call_count)
+        self.assertEqual("connection_error", receipt.error_code)
+        self.assertFalse(receipt.ambiguous)
+        logs = str(output.call_args_list)
+        self.assertIn("cause=ConnectionRefusedError", logs)
+        self.assertIn("errno=111", logs)
+        self.assertNotIn("secret-token", logs)
+        self.assertNotIn("private", logs)
 
     @mock.patch("telegram.requests.post")
     def test_text_returns_normalized_receipt_and_uses_timeout(self, post):
@@ -62,6 +277,69 @@ class TelegramAdapterTest(unittest.TestCase):
         self.assertEqual((1,), receipts[0].message_ids)
         self.assertEqual(1234, receipts[0].telegram_sent_at)
         self.assertEqual(telegram.TELEGRAM_HTTP_TIMEOUT, post.call_args.kwargs["timeout"])
+
+    @mock.patch("telegram.requests.post")
+    @mock.patch("time.sleep")
+    def test_photo_files_keep_album_order_caption_and_rewind_before_retry(self, sleep, post):
+        streams = [io.BytesIO(bytes([i])) for i in range(11)]
+        uploads = [telegram.TelegramUpload("photo.jpg", lambda s=s: s, "photo") for s in streams]
+        observed = []
+
+        def verify_post(url, *, data, files, timeout, **kwargs):
+            self.assertEqual((5, 60), timeout)
+            if url.endswith("/sendMediaGroup"):
+                media = json.loads(data["media"])
+                self.assertEqual(["caption"] + [None] * 9, [item.get("caption") for item in media])
+                self.assertTrue(all(item["media"].startswith("attach://") for item in media))
+                observed.append([files[item["media"][9:]][1].read()[0] for item in media])
+                if len(observed) == 1:
+                    raise requests.ConnectTimeout()
+                return FakeResponse({"ok": True, "result": [message(i) for i in range(1, 11)]})
+            self.assertTrue(url.endswith("/sendPhoto"))
+            self.assertNotIn("caption", data)
+            self.assertNotIn("photo", data)
+            observed.append([files["photo"][1].read()[0]])
+            return FakeResponse({"ok": True, "result": message(11)})
+
+        post.side_effect = verify_post
+        receipts = telegram.send_to_telegram("token", "chat", "caption", uploads)
+        self.assertEqual([list(range(10)), list(range(10)), [10]], observed)
+        self.assertEqual([tuple(range(1, 11)), (11,)], [r.message_ids for r in receipts])
+        self.assertTrue(all(s.closed for s in streams))
+
+    @mock.patch("telegram.requests.post")
+    def test_album_read_timeout_closes_files_without_opening_next_chunk(self, post):
+        streams = []
+
+        def open_photo():
+            stream = io.BytesIO(b"image")
+            streams.append(stream)
+            return stream
+
+        post.side_effect = requests.ReadTimeout()
+        photos = [telegram.TelegramUpload("photo.jpg", open_photo, "photo") for _ in range(11)]
+        receipts = telegram.send_to_telegram("token", "chat", "caption", photos)
+        self.assertEqual(1, len(receipts))
+        self.assertTrue(receipts[0].ambiguous)
+        self.assertEqual(10, len(streams))
+        self.assertTrue(all(s.closed for s in streams))
+        post.assert_called_once()
+
+    @mock.patch("telegram.requests.post")
+    def test_photo_download_failure_preserves_other_photo_and_notice(self, post):
+        @contextmanager
+        def failed():
+            raise OSError("private url")
+            yield
+
+        post.side_effect = self.successful_post
+        uploads = [telegram.TelegramUpload("bad.jpg", failed, "photo"),
+                   telegram.TelegramUpload("ok.jpg", lambda: io.BytesIO(b"image"), "photo")]
+        receipts = telegram.send_to_telegram("token", "chat", "caption", uploads)
+        self.assertEqual(["sendPhoto", "sendMessage"], [r.method for r in receipts])
+        self.assertEqual("caption", post.call_args_list[0].kwargs["data"]["caption"])
+        self.assertIn("bad.jpg", post.call_args_list[1].kwargs["data"]["text"])
+        self.assertNotIn("private url", repr(post.call_args_list))
 
     @mock.patch("telegram.requests.post")
     def test_photo_chunking_uses_valid_single_and_group_methods(self, post):

@@ -4,6 +4,9 @@ from pathlib import Path
 from types import SimpleNamespace
 import tempfile
 import unittest
+from unittest import mock
+
+import requests
 
 from message_store import MessageStore
 from message_sync import (
@@ -12,7 +15,7 @@ from message_sync import (
     classify_telegram_failure,
     render_max_message,
 )
-from telegram import TelegramReceipt
+from telegram import TELEGRAM_UPLOAD_LIMIT, TelegramReceipt, TelegramUpload, iter_send_to_telegram
 
 
 def event(
@@ -489,6 +492,108 @@ class MessageSynchronizerTest(unittest.TestCase):
             [("-100-current", 501, "<b>Алиса · Тестовая группа</b>\nedited text")],
             self.edited_caption,
         )
+
+    @mock.patch("telegram.requests.post")
+    def test_photo_upload_read_timeout_does_not_send_url_or_replay(self, post):
+        url = "https://i.oneme.ru/i?private"
+        self.current_render = rendered(attachments=[{"_type": "PHOTO", "baseUrl": url}])
+        self.sync.send_iter = iter_send_to_telegram
+        stream = io.BytesIO(b"image")
+        client = SimpleNamespace(
+            open_attachment=mock.Mock(return_value=stream),
+            transfer_while_receiving=mock.Mock(side_effect=lambda transfer: transfer()),
+        )
+        post.side_effect = requests.ReadTimeout()
+        self.assertEqual("uncertain_create", self.sync.handle_event(client, event("created")).sync_state)
+        self.assertEqual("ignored_duplicate", self.sync.handle_event(client, event("created")).action)
+        client.open_attachment.assert_called_once_with(url, 10_000_000, "PHOTO")
+        client.transfer_while_receiving.assert_called_once()
+        post.assert_called_once()
+        self.assertTrue(post.call_args.args[0].endswith("/sendPhoto"))
+        self.assertNotIn(url, repr(post.call_args.kwargs["data"]))
+        self.assertIs(stream, post.call_args.kwargs["files"]["photo"][1])
+        self.assertEqual((5, 60), post.call_args.kwargs["timeout"])
+        self.assertTrue(stream.closed)
+
+    @mock.patch("telegram.requests.post")
+    def test_forwarded_file_uses_received_message_and_nested_file_id(self, post):
+        source = message(2, "Алиса")
+        source.kwargs["link"] = {
+            "type": "FORWARD",
+            "chatId": 20,
+            "message": {
+                "id": 789,
+                "attaches": [{"_type": "FILE", "fileId": 42, "name": "manual.docx"}],
+            },
+        }
+        client = SimpleNamespace(
+            resolve_attachment_url=mock.Mock(return_value="https://fd.oneme.ru/test"),
+            open_attachment=lambda *_args: io.BytesIO(b"document"),
+            transfer_while_receiving=lambda transfer: transfer(),
+        )
+        self.sync.hydrate_message = lambda *_args: source
+        self.sync.render_message = render_max_message
+        self.sync.send_iter = iter_send_to_telegram
+        post.return_value.status_code = 200
+        post.return_value.json.return_value = {"ok": True, "result": {"message_id": 501}}
+
+        result = self.sync.handle_event(client, event("created", chat_id=10, message_id="123"))
+
+        client.resolve_attachment_url.assert_called_once_with(10, "123", ("FILE", "fileId", 42))
+        self.assertEqual("created", result.action)
+        post.assert_called_once()
+        self.assertTrue(post.call_args.args[0].endswith("/sendDocument"))
+        self.assertEqual("manual.docx", post.call_args.kwargs["files"]["document"][0])
+
+    def test_file_caption_edit_and_delete_use_all_confirmed_messages(self):
+        source = message(2, "Алиса")
+        source.attaches = [
+            {"_type": "FILE", "fileId": 2, "token": "old-token"},
+            {"_type": "PHOTO", "photoId": 3, "baseUrl": "https://example.test/photo"},
+        ]
+        client = SimpleNamespace(
+            resolve_attachment_url=lambda *_args: "https://fd.oneme.ru/test",
+            transfer_while_receiving=lambda transfer: transfer(),
+            open_attachment=lambda *_args: io.BytesIO(b"document"),
+        )
+        self.sync.hydrate_message = lambda *_args: source
+        self.sync.render_message = render_max_message
+
+        def send_parts(_token, _chat_id, _html, attachments):
+            self.assertIsInstance(attachments[0], TelegramUpload)
+            yield TelegramReceipt(method="sendPhoto", ok=True, message_ids=(501,))
+            self.assertEqual((501,), self.store.get(10, "max-1").tg_message_ids)
+            yield TelegramReceipt(method="sendDocument", ok=True, message_ids=(502,))
+
+        self.sync.send_iter = send_parts
+        self.assertEqual("created", self.sync.handle_event(client, event("created")).action)
+        source.attaches[0]["token"] = "refreshed-token"
+        source.text = "edited"
+        self.assertEqual("edited", self.sync.handle_event(client, event("edited", 120)).action)
+        self.assertEqual([("-100-current", 501, "<b>Алиса</b>\nedited")], self.edited_caption)
+        self.assertEqual("deleted", self.sync.handle_event(client, event("removed", 130)).action)
+        self.assertEqual([("-100-current", (501, 502))], self.deleted)
+
+    def test_existing_file_mapping_with_legacy_fingerprint_can_be_edited(self):
+        source = message(2, "Алиса")
+        source.attaches = [{"_type": "FILE", "fileId": 2, "token": "old-token"}]
+        current = render_max_message(None, source)
+        self.seed_mapping(media=current.legacy_media_fingerprint, editable_kind="caption")
+        self.sync.hydrate_message = lambda *_args: source
+        self.sync.render_message = render_max_message
+
+        self.assertEqual("edited", self.sync.handle_event(None, event("edited", 120)).action)
+        self.assertEqual([("-100-stored", 501, current.html)], self.edited_caption)
+
+    def test_oversized_file_does_not_request_url(self):
+        def unexpected_lookup(*_args):
+            self.fail("An oversized attachment cannot be sent")
+
+        client = SimpleNamespace(resolve_attachment_url=unexpected_lookup)
+        attachment = {"_type": "FILE", "fileId": 2, "size": TELEGRAM_UPLOAD_LIMIT + 1}
+        self.current_render = rendered(attachments=[attachment])
+
+        self.assertEqual("created", self.sync.handle_event(client, event("created")).action)
 
     def test_lifecycle_log_has_route_and_type_metadata_without_message_content(self):
         self.sync._log_level = "DEBUG"
