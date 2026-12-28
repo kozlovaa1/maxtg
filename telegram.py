@@ -140,14 +140,19 @@ def _telegram_request(
     api_url = f"https://api.telegram.org/bot{bot_token}/{method}"
     # Edits and deletes have their own bounded retry policy in message_sync.
     delays = _CONNECT_RETRY_DELAYS if method.startswith("send") else ()
+    rate_retries = 3 if method.startswith("send") else 0
     options = {"files": files} if files is not None else {}
     try:
         positions = [(stream, stream.tell()) for _, stream in (files or {}).values()]
     except (AttributeError, OSError, ValueError):
         positions = []
         delays = ()
+        rate_retries = 0
 
-    for attempt in range(1, len(delays) + 2):
+    connect_delays = iter(delays)
+    attempt = 0
+    while True:
+        attempt += 1
         started = time.monotonic()
         try:
             # A failed connection after a redirect says nothing about the first POST.
@@ -156,7 +161,8 @@ def _telegram_request(
             )
         except requests.RequestException as error:
             code, unconnected, reason = _transport_failure(error)
-            retry = unconnected and attempt <= len(delays)
+            delay = next(connect_delays, None) if unconnected else None
+            retry = delay is not None
             if retry:
                 # requests consumes multipart streams before opening the connection.
                 try:
@@ -174,7 +180,7 @@ def _telegram_request(
                 retry=retry, unconnected=unconnected,
             )
             if retry:
-                time.sleep(delays[attempt - 1])
+                time.sleep(delay)
                 continue
             return _TelegramResponse(
                 method=method, ok=False, error_kind="transport",
@@ -184,7 +190,19 @@ def _telegram_request(
             "INFO" if attempt > 1 or files else "DEBUG", "http_response", method, attempt, started,
             status=response.status_code, file_count=len(files or {}),
         )
-        return _parse_telegram_response(method, response)
+        result = _parse_telegram_response(method, response)
+        if result.error_code != "telegram_429" or not rate_retries:
+            return result
+        # Telegram rejected only this request. Earlier chunks are already checkpointed.
+        try:
+            for stream, position in positions:
+                stream.seek(position)
+        except (AttributeError, OSError, ValueError):
+            return result
+        delay = max(1, result.retry_after or 5)
+        _log_transport("WARN", "rate_limit_retry", method, attempt, started, delay=delay)
+        rate_retries -= 1
+        time.sleep(delay)
 
 
 def _parse_telegram_response(method, response) -> _TelegramResponse:

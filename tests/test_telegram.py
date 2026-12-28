@@ -204,6 +204,26 @@ class TelegramAdapterTest(unittest.TestCase):
         self.assertEqual([b"document", b"document"], observed)
 
     @mock.patch("telegram.requests.post")
+    @mock.patch("time.sleep")
+    def test_rate_limit_retries_only_rejected_upload(self, sleep, post):
+        observed = []
+
+        def send(url, *, files, **kwargs):
+            observed.append(files["document"][1].read())
+            if len(observed) == 2:
+                return FakeResponse({"ok": False, "error_code": 429,
+                                     "parameters": {"retry_after": 23}}, status_code=429)
+            return FakeResponse({"ok": True, "result": message(len(observed))})
+
+        post.side_effect = send
+        uploads = [telegram.TelegramUpload("file.zip", lambda b=b: io.BytesIO(b))
+                   for b in (b"first", b"second")]
+        receipts = telegram.send_to_telegram("token", "chat", "caption", uploads)
+        self.assertEqual([(1,), (3,)], [r.message_ids for r in receipts])
+        self.assertEqual([b"first", b"second", b"second"], observed)
+        sleep.assert_called_once_with(23)
+
+    @mock.patch("telegram.requests.post")
     def test_upload_without_rewind_does_not_send_empty_file(self, post):
         stream = io.BytesIO(b"document")
         stream.seek = mock.Mock(side_effect=io.UnsupportedOperation("private name"))
@@ -436,7 +456,8 @@ class TelegramAdapterTest(unittest.TestCase):
         self.assertNotIn("private body", repr(receipt))
 
     @mock.patch("telegram.requests.post")
-    def test_api_error_exposes_code_and_retry_after_without_description(self, post):
+    @mock.patch("time.sleep")
+    def test_api_error_exposes_code_and_retry_after_without_description(self, sleep, post):
         secret_description = "private upstream detail"
         post.return_value = FakeResponse(
             {
@@ -452,6 +473,7 @@ class TelegramAdapterTest(unittest.TestCase):
         self.assertEqual("api", receipt.error_kind)
         self.assertEqual("telegram_429", receipt.error_code)
         self.assertEqual(7, receipt.retry_after)
+        self.assertEqual([mock.call(7)] * 3, sleep.call_args_list)
         self.assertNotIn(secret_description, repr(receipt))
 
     @mock.patch("telegram.requests.post")
