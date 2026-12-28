@@ -2,11 +2,13 @@ from contextlib import contextmanager
 from http.client import RemoteDisconnected
 import io
 import json
+import ssl
 import unittest
 from unittest import mock
 
 import requests
 from urllib3.exceptions import MaxRetryError, NewConnectionError, ProtocolError
+from urllib3.response import HTTPResponse
 
 import telegram
 
@@ -34,7 +36,7 @@ class TelegramAdapterTest(unittest.TestCase):
         self.assertIsNone(telegram.telegram_post_link("123456", 239))
         self.assertIsNone(telegram.telegram_post_link("@bad/name", 239))
 
-    @mock.patch("telegram.requests.post")
+    @mock.patch("telegram._telegram_post")
     def test_get_chat_type_validates_response(self, post):
         post.return_value = FakeResponse({"ok": True, "result": {"type": "channel"}})
         self.assertEqual(("channel", None), telegram.get_telegram_chat_type("token", "chat"))
@@ -54,7 +56,7 @@ class TelegramAdapterTest(unittest.TestCase):
             return FakeResponse({"ok": True, "result": True})
         return FakeResponse({"ok": True, "result": message(1)})
 
-    @mock.patch("telegram.requests.post")
+    @mock.patch("telegram._telegram_post")
     def test_uploads_file_and_photo_with_one_editable_caption(self, post):
         stub_file = io.BytesIO(b"test document")
         observed = []
@@ -80,7 +82,7 @@ class TelegramAdapterTest(unittest.TestCase):
         self.assertTrue(all(receipt.ok for receipt in receipts))
         self.assertTrue(stub_file.closed)
 
-    @mock.patch("telegram.requests.post")
+    @mock.patch("telegram._telegram_post")
     def test_upload_uses_text_for_a_long_caption(self, post):
         post.return_value = FakeResponse({"ok": True, "result": message(1)})
         upload = telegram.TelegramUpload("file.zip", lambda: io.BytesIO(b"test"))
@@ -92,7 +94,7 @@ class TelegramAdapterTest(unittest.TestCase):
         self.assertEqual(caption, post.call_args_list[0].kwargs["data"]["text"])
         self.assertNotIn("caption", post.call_args_list[1].kwargs["data"])
 
-    @mock.patch("telegram.requests.post")
+    @mock.patch("telegram._telegram_post")
     def test_download_failure_keeps_other_files_and_escapes_notice(self, post):
         post.return_value = FakeResponse({"ok": True, "result": message(1)})
 
@@ -114,7 +116,7 @@ class TelegramAdapterTest(unittest.TestCase):
             post.call_args_list[1].kwargs["data"]["text"],
         )
 
-    @mock.patch("telegram.requests.post")
+    @mock.patch("telegram._telegram_post")
     def test_ambiguous_upload_does_not_send_other_files(self, post):
         post.side_effect = requests.Timeout("private exception")
         uploads = [telegram.TelegramUpload(name, lambda: io.BytesIO(b"test"))
@@ -127,7 +129,7 @@ class TelegramAdapterTest(unittest.TestCase):
         self.assertEqual("timeout", receipts[0].error_code)
         self.assertTrue(receipts[0].ambiguous)
 
-    @mock.patch("telegram.requests.post")
+    @mock.patch("telegram._telegram_post")
     @mock.patch("time.sleep")
     def test_retry_only_unconnected_chunk(self, sleep, post):
         first = [message(i) for i in range(1, 11)]
@@ -154,7 +156,7 @@ class TelegramAdapterTest(unittest.TestCase):
         self.assertNotIn("private", logs)
         self.assertNotIn("secret-token", logs)
 
-    @mock.patch("telegram.requests.post")
+    @mock.patch("telegram._telegram_post")
     @mock.patch("time.sleep")
     def test_connection_attempts_are_bounded_and_do_not_multiply_edit_retries(self, sleep, post):
         post.side_effect = requests.ConnectTimeout()
@@ -167,7 +169,7 @@ class TelegramAdapterTest(unittest.TestCase):
         telegram.edit_telegram_text("token", "chat", 51, "edit")
         self.assertEqual(1, post.call_count)
 
-    @mock.patch("telegram.requests.post")
+    @mock.patch("telegram._telegram_post")
     @mock.patch("time.sleep")
     def test_ambiguous_failure_stops_retries_and_logs_only_metadata(self, sleep, post):
         for error in (requests.ReadTimeout("private details"), requests.Timeout(),
@@ -186,7 +188,7 @@ class TelegramAdapterTest(unittest.TestCase):
                 for private in ("secret-token", "private", "api.telegram.org"):
                     self.assertNotIn(private, logs)
 
-    @mock.patch("telegram.requests.post")
+    @mock.patch("telegram._telegram_post")
     @mock.patch("time.sleep")
     def test_connect_retry_rewinds_upload(self, sleep, post):
         observed = []
@@ -203,7 +205,7 @@ class TelegramAdapterTest(unittest.TestCase):
         self.assertTrue(receipt.ok)
         self.assertEqual([b"document", b"document"], observed)
 
-    @mock.patch("telegram.requests.post")
+    @mock.patch("telegram._telegram_post")
     @mock.patch("time.sleep")
     def test_rate_limit_retries_only_rejected_upload(self, sleep, post):
         observed = []
@@ -223,7 +225,7 @@ class TelegramAdapterTest(unittest.TestCase):
         self.assertEqual([b"first", b"second", b"second"], observed)
         sleep.assert_called_once_with(23)
 
-    @mock.patch("telegram.requests.post")
+    @mock.patch("telegram._telegram_post")
     def test_upload_without_rewind_does_not_send_empty_file(self, post):
         stream = io.BytesIO(b"document")
         stream.seek = mock.Mock(side_effect=io.UnsupportedOperation("private name"))
@@ -234,20 +236,86 @@ class TelegramAdapterTest(unittest.TestCase):
         self.assertEqual(1, post.call_count)
 
     @mock.patch("requests.sessions.get_environ_proxies", return_value={})
-    @mock.patch("urllib3.connection.HTTPSConnection.connect")
-    def test_protocol_reset_during_connect_logs_cause_without_replay(self, connect, proxies):
-        connect.side_effect = ConnectionResetError(104, "private details")
+    @mock.patch("urllib3.connection.HTTPSConnection._new_conn")
+    @mock.patch("ssl.SSLContext.wrap_socket")
+    @mock.patch("urllib3.connection.HTTPSConnection.request")
+    @mock.patch("time.sleep")
+    def test_tls_resets_exhaust_connect_budget_before_post(
+        self, sleep, request, wrap, new_conn, proxies,
+    ):
+        wrap.side_effect = ConnectionResetError(104, "private details")
         with mock.patch("builtins.print") as output:
             receipt = telegram.send_to_telegram("secret-token", "chat", "private body")[0]
-        self.assertEqual(1, connect.call_count)
-        self.assertTrue(receipt.ambiguous)
+        self.assertEqual(3, wrap.call_count)
+        request.assert_not_called()
+        self.assertEqual([mock.call(0.5), mock.call(1.5)], sleep.call_args_list)
+        self.assertFalse(receipt.ok)
+        self.assertFalse(receipt.ambiguous)
+        self.assertEqual("connection_error", receipt.error_code)
         logs = str(output.call_args_list)
-        self.assertIn("reason=ProtocolError", logs)
+        self.assertIn("reason=NewConnectionError", logs)
         self.assertIn("cause=ConnectionResetError", logs)
         self.assertIn("errno=104", logs)
         self.assertIn("stage=connect", logs)
         self.assertNotIn("secret-token", logs)
         self.assertNotIn("private", logs)
+
+    @mock.patch("requests.sessions.get_environ_proxies", return_value={})
+    @mock.patch("urllib3.connection.HTTPSConnection.connect")
+    def test_tls_certificate_error_is_not_retried(self, connect, proxies):
+        connect.side_effect = ssl.SSLCertVerificationError("invalid certificate")
+        receipt = telegram.send_to_telegram("token", "chat", "body")[0]
+        self.assertFalse(receipt.ok)
+        self.assertEqual(1, connect.call_count)
+
+    @mock.patch("requests.sessions.get_environ_proxies", return_value={})
+    @mock.patch("urllib3.connection.HTTPSConnection.connect", autospec=True)
+    @mock.patch("urllib3.connection.HTTPSConnection.request")
+    @mock.patch("urllib3.connection.HTTPSConnection.getresponse")
+    @mock.patch("time.sleep")
+    def test_connect_reset_then_one_post_even_if_response_is_lost(
+        self, sleep, getresponse, request, connect, proxies,
+    ):
+        def reconnect(conn):
+            if connect.call_count == 1:
+                raise ConnectionResetError(104, "reset before POST")
+            conn.sock = mock.Mock()
+            conn.is_verified = True
+
+        connect.side_effect = reconnect
+        for lost in (False, True):
+            with self.subTest(lost=lost):
+                for patched in (connect, request, getresponse, sleep):
+                    patched.reset_mock()
+                body = json.dumps({"ok": True, "result": message(51)}).encode()
+                getresponse.return_value = HTTPResponse(
+                    body=io.BytesIO(body), status=200, preload_content=False,
+                )
+                getresponse.side_effect = ConnectionResetError(104, "lost response") if lost else None
+                receipt = telegram.send_to_telegram("token", "chat", "body")[0]
+                self.assertEqual(2, connect.call_count)
+                sleep.assert_called_once_with(0.5)
+                request.assert_called_once()
+                getresponse.assert_called_once()
+                self.assertEqual(lost, receipt.ambiguous)
+                self.assertEqual(() if lost else (51,), receipt.message_ids)
+
+    @mock.patch("requests.sessions.get_environ_proxies", return_value={})
+    @mock.patch("urllib3.connection.HTTPSConnection.connect", autospec=True)
+    def test_reset_while_sending_is_not_retried(self, connect, proxies):
+        sock = mock.Mock()
+        sock.sendall.side_effect = ConnectionResetError(104, "interrupted send")
+        sock.makefile.return_value = io.BytesIO()
+
+        def fake_connect(conn):
+            conn.sock = sock
+            conn.is_verified = True
+
+        connect.side_effect = fake_connect
+        receipt = telegram.send_to_telegram("token", "chat", "body")[0]
+        sock.sendall.assert_called_once()
+        self.assertEqual(1, connect.call_count)
+        self.assertTrue(receipt.ambiguous)
 
     @mock.patch("requests.sessions.get_environ_proxies", return_value={})
     @mock.patch("urllib3.connection.HTTPSConnection.connect", autospec=True)
@@ -285,7 +353,7 @@ class TelegramAdapterTest(unittest.TestCase):
         self.assertNotIn("secret-token", logs)
         self.assertNotIn("private", logs)
 
-    @mock.patch("telegram.requests.post")
+    @mock.patch("telegram._telegram_post")
     def test_text_returns_normalized_receipt_and_uses_timeout(self, post):
         post.side_effect = self.successful_post
 
@@ -298,7 +366,7 @@ class TelegramAdapterTest(unittest.TestCase):
         self.assertEqual(1234, receipts[0].telegram_sent_at)
         self.assertEqual(telegram.TELEGRAM_HTTP_TIMEOUT, post.call_args.kwargs["timeout"])
 
-    @mock.patch("telegram.requests.post")
+    @mock.patch("telegram._telegram_post")
     @mock.patch("time.sleep")
     def test_photo_files_keep_album_order_caption_and_rewind_before_retry(self, sleep, post):
         streams = [io.BytesIO(bytes([i])) for i in range(11)]
@@ -327,7 +395,7 @@ class TelegramAdapterTest(unittest.TestCase):
         self.assertEqual([tuple(range(1, 11)), (11,)], [r.message_ids for r in receipts])
         self.assertTrue(all(s.closed for s in streams))
 
-    @mock.patch("telegram.requests.post")
+    @mock.patch("telegram._telegram_post")
     def test_album_read_timeout_closes_files_without_opening_next_chunk(self, post):
         streams = []
 
@@ -345,7 +413,7 @@ class TelegramAdapterTest(unittest.TestCase):
         self.assertTrue(all(s.closed for s in streams))
         post.assert_called_once()
 
-    @mock.patch("telegram.requests.post")
+    @mock.patch("telegram._telegram_post")
     def test_photo_download_failure_preserves_other_photo_and_notice(self, post):
         @contextmanager
         def failed():
@@ -361,7 +429,7 @@ class TelegramAdapterTest(unittest.TestCase):
         self.assertIn("bad.jpg", post.call_args_list[1].kwargs["data"]["text"])
         self.assertNotIn("private url", repr(post.call_args_list))
 
-    @mock.patch("telegram.requests.post")
+    @mock.patch("telegram._telegram_post")
     def test_photo_chunking_uses_valid_single_and_group_methods(self, post):
         for photo_count, expected_methods in (
             (1, ["sendPhoto"]),
@@ -394,7 +462,7 @@ class TelegramAdapterTest(unittest.TestCase):
                     if "media" in last_payload:
                         self.assertNotIn("caption", json.loads(last_payload["media"])[0])
 
-    @mock.patch("telegram.requests.post")
+    @mock.patch("telegram._telegram_post")
     def test_partial_chunk_success_keeps_confirmed_message_ids(self, post):
         first_result = [message(index) for index in range(10, 20)]
         post.side_effect = [
@@ -414,7 +482,7 @@ class TelegramAdapterTest(unittest.TestCase):
         self.assertEqual("timeout", receipts[1].error_code)
         self.assertTrue(receipts[1].ambiguous)
 
-    @mock.patch("telegram.requests.post")
+    @mock.patch("telegram._telegram_post")
     def test_iter_send_yields_before_starting_next_chunk(self, post):
         post.side_effect = self.successful_post
         attachments = [
@@ -433,7 +501,7 @@ class TelegramAdapterTest(unittest.TestCase):
         self.assertTrue(second_receipt.ok)
         self.assertEqual(2, post.call_count)
 
-    @mock.patch("telegram.requests.post")
+    @mock.patch("telegram._telegram_post")
     def test_invalid_message_result_is_structured(self, post):
         post.return_value = FakeResponse({"ok": True, "result": {"date": 1234}})
 
@@ -444,7 +512,7 @@ class TelegramAdapterTest(unittest.TestCase):
         self.assertEqual("invalid_message_result", receipt.error_code)
         self.assertTrue(receipt.ambiguous)
 
-    @mock.patch("telegram.requests.post")
+    @mock.patch("telegram._telegram_post")
     def test_invalid_json_is_structured_without_response_body(self, post):
         post.return_value = FakeResponse(status_code=502, json_error=ValueError("private body"))
 
@@ -455,7 +523,7 @@ class TelegramAdapterTest(unittest.TestCase):
         self.assertEqual("http_502", receipt.error_code)
         self.assertNotIn("private body", repr(receipt))
 
-    @mock.patch("telegram.requests.post")
+    @mock.patch("telegram._telegram_post")
     @mock.patch("time.sleep")
     def test_api_error_exposes_code_and_retry_after_without_description(self, sleep, post):
         secret_description = "private upstream detail"
@@ -476,7 +544,7 @@ class TelegramAdapterTest(unittest.TestCase):
         self.assertEqual([mock.call(7)] * 3, sleep.call_args_list)
         self.assertNotIn(secret_description, repr(receipt))
 
-    @mock.patch("telegram.requests.post")
+    @mock.patch("telegram._telegram_post")
     def test_edit_text_and_caption_use_existing_message(self, post):
         post.side_effect = [
             FakeResponse({"ok": True, "result": message(51)}),
@@ -493,7 +561,7 @@ class TelegramAdapterTest(unittest.TestCase):
         self.assertEqual("editMessageText", post.call_args_list[0].args[0].rsplit("/", 1)[-1])
         self.assertEqual("editMessageCaption", post.call_args_list[1].args[0].rsplit("/", 1)[-1])
 
-    @mock.patch("telegram.requests.post")
+    @mock.patch("telegram._telegram_post")
     def test_message_not_modified_is_converged(self, post):
         post.return_value = FakeResponse(
             {"ok": False, "error_code": 400, "description": "Bad Request: message is not modified"}
@@ -504,7 +572,7 @@ class TelegramAdapterTest(unittest.TestCase):
         self.assertTrue(receipt.ok)
         self.assertEqual("message_not_modified", receipt.error_code)
 
-    @mock.patch("telegram.requests.post")
+    @mock.patch("telegram._telegram_post")
     def test_batch_delete_accepts_up_to_100_ids(self, post):
         post.side_effect = self.successful_post
 
@@ -515,7 +583,7 @@ class TelegramAdapterTest(unittest.TestCase):
         self.assertEqual((101,), receipts[1].message_ids)
         self.assertTrue(all(receipt.ok for receipt in receipts))
 
-    @mock.patch("telegram.requests.post")
+    @mock.patch("telegram._telegram_post")
     def test_failed_batch_falls_back_and_missing_message_is_converged(self, post):
         post.side_effect = [
             FakeResponse({"ok": False, "error_code": 500, "description": "server error"}),

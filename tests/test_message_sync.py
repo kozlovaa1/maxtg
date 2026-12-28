@@ -493,7 +493,7 @@ class MessageSynchronizerTest(unittest.TestCase):
             self.edited_caption,
         )
 
-    @mock.patch("telegram.requests.post")
+    @mock.patch("telegram._telegram_post")
     def test_photo_upload_read_timeout_does_not_send_url_or_replay(self, post):
         url = "https://i.oneme.ru/i?private"
         self.current_render = rendered(attachments=[{"_type": "PHOTO", "baseUrl": url}])
@@ -515,7 +515,7 @@ class MessageSynchronizerTest(unittest.TestCase):
         self.assertEqual((5, 60), post.call_args.kwargs["timeout"])
         self.assertTrue(stream.closed)
 
-    @mock.patch("telegram.requests.post")
+    @mock.patch("telegram._telegram_post")
     def test_forwarded_file_uses_received_message_and_nested_file_id(self, post):
         source = message(2, "Алиса")
         source.kwargs["link"] = {

@@ -11,6 +11,7 @@ from traceback import walk_tb
 from typing import Any, BinaryIO, Callable, ContextManager, Iterable
 
 import requests
+from urllib3.connectionpool import HTTPSConnectionPool
 from urllib3.exceptions import MaxRetryError, NewConnectionError, ProtocolError
 
 
@@ -88,6 +89,25 @@ def _log_transport(level, event, method, attempt, started, **details):
     )
 
 
+class _TelegramHTTPSPool(HTTPSConnectionPool):
+    def _validate_conn(self, conn):
+        # urllib3 finishes this step before conn.request() can send any HTTP data.
+        try:
+            super()._validate_conn(conn)
+        except ConnectionResetError as error:
+            raise NewConnectionError(conn, "HTTPS reset before request") from error
+
+
+def _telegram_post(url, **kwargs):
+    with requests.Session() as session:
+        manager = session.get_adapter(url).poolmanager
+        # The default pool class mapping is shared across urllib3 clients.
+        manager.pool_classes_by_scheme = {
+            **manager.pool_classes_by_scheme, "https": _TelegramHTTPSPool,
+        }
+        return session.post(url, **kwargs)
+
+
 def _transport_failure(error):
     if isinstance(error, requests.Timeout):
         code = "timeout"
@@ -156,7 +176,7 @@ def _telegram_request(
         started = time.monotonic()
         try:
             # A failed connection after a redirect says nothing about the first POST.
-            response = requests.post(
+            response = _telegram_post(
                 api_url, data=data, timeout=timeout, allow_redirects=False, **options,
             )
         except requests.RequestException as error:
