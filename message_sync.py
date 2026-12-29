@@ -327,7 +327,8 @@ class MessageSynchronizer:
         self._alert_last[alert_key] = now
         try:
             self.monitor_callback(
-                "Telegram sync failed",
+                "Telegram не нашёл сообщение для редактирования"
+                if error_code == "edit_target_not_found" else "Telegram sync failed",
                 f"action={action}, chat_id={event.chat_id}, message_id={event.message_id}, "
                 f"error_code={error_code}",
             )

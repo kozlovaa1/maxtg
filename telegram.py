@@ -64,8 +64,12 @@ class _TelegramResponse:
     ambiguous: bool = False
 
 
-def _known_api_error(description: object) -> str | None:
+def _known_api_error(method: str, description: object) -> str | None:
     normalized = str(description or "").lower()
+    if method in ("editMessageText", "editMessageCaption") and (
+        "message to edit not found" in normalized or "message_id_invalid" in normalized
+    ):
+        return "edit_target_not_found"
     if "message to delete not found" in normalized or "message_id_invalid" in normalized:
         return "message_not_found"
     if "message is not modified" in normalized:
@@ -254,7 +258,7 @@ def _parse_telegram_response(method, response) -> _TelegramResponse:
     retry_after = parameters.get("retry_after") if isinstance(parameters, dict) else None
     if isinstance(retry_after, bool) or not isinstance(retry_after, int):
         retry_after = None
-    known_error = _known_api_error(payload.get("description"))
+    known_error = _known_api_error(method, payload.get("description"))
     raw_error_code = payload.get("error_code")
     if known_error:
         error_code = known_error

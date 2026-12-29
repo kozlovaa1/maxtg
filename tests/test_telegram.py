@@ -562,6 +562,18 @@ class TelegramAdapterTest(unittest.TestCase):
         self.assertEqual("editMessageCaption", post.call_args_list[1].args[0].rsplit("/", 1)[-1])
 
     @mock.patch("telegram._telegram_post")
+    def test_missing_edit_target_is_not_a_successful_delete(self, post):
+        for edit in (telegram.edit_telegram_text, telegram.edit_telegram_caption):
+            for reason in ("message to edit not found", "MESSAGE_ID_INVALID"):
+                with self.subTest(edit=edit.__name__, reason=reason):
+                    post.return_value = FakeResponse(
+                        {"ok": False, "error_code": 400, "description": f"Bad Request: {reason}"}
+                    )
+                    receipt = edit("token", "chat", 51, "updated")
+                    self.assertFalse(receipt.ok)
+                    self.assertEqual("edit_target_not_found", receipt.error_code)
+
+    @mock.patch("telegram._telegram_post")
     def test_message_not_modified_is_converged(self, post):
         post.return_value = FakeResponse(
             {"ok": False, "error_code": 400, "description": "Bad Request: message is not modified"}
